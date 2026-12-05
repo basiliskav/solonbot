@@ -4,7 +4,7 @@ services:
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-stavrobot}
       POSTGRES_USER: ${POSTGRES_USER:-stavrobot}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-stavrobot}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}
     volumes:
       - {{ HM_DATA_DIR }}/postgres:/var/lib/postgresql/data
   app:
@@ -12,7 +12,7 @@ services:
       PGHOST: postgres
       PGPORT: 5432
       PGUSER: ${POSTGRES_USER:-stavrobot}
-      PGPASSWORD: ${POSTGRES_PASSWORD:-stavrobot}
+      PGPASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}
       PGDATABASE: ${POSTGRES_DB:-stavrobot}
       STAVROBOT_LOG_LEVEL: ${STAVROBOT_LOG_LEVEL:-info}
       CONFIG_PATH: /app/config/config.toml
