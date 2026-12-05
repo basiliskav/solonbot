@@ -7,12 +7,13 @@ The project's GitHub URL is https://github.com/skorokithakis/stavrobot/.
 ## Fork
 
 - This repository is Solonbot, a fork. Remote `origin` is https://github.com/basiliskav/solonbot (push here). Remote `upstream` is https://github.com/skorokithakis/stavrobot (never push or open PRs there). The upstream URL above refers to the original project.
-- Syncing: `git fetch upstream`, then merge `upstream/master` into `master` (do not rebase; history is already published). For conflicts, take upstream's side. After syncing, `git diff upstream/master` should show only the fork files (this section, the README notice, the `ARCHITECTURE.md` database-network text, `docker-compose.yml`, `docker-compose.harbormaster.yml`, `env.example`, `scripts/pg-backup.sh`, and `.gnosis/entries.jsonl`).
+- Syncing: `git fetch upstream`, then merge `upstream/master` into `master` (do not rebase; history is already published). For conflicts, take upstream's side. After syncing, `git diff upstream/master` should show only the fork files (this section, the README notice, the `ARCHITECTURE.md` database-network text, `docker-compose.yml`, `docker-compose.harbormaster.yml`, `env.example`, `scripts/pg-backup.sh`, `.gitignore`, and `.gnosis/entries.jsonl`).
 - The fork no longer renames anything: all names, log tags, Postgres defaults, and UI text stay as upstream, except for the backup prefix and Postgres password noted below. The bot's name is set via `customPrompt` in `config.toml` (e.g. `Your name is Solonbot.`). Existing deployments set the `POSTGRES_USER`, `POSTGRES_DB` and `POSTGRES_PASSWORD` env vars to their existing database values.
 - Fork-specific changes (keep them on upstream syncs):
   - `plugin-runner` joins the `database` network in `docker-compose.yml` (in addition to default) so the fitness-db plugin can reach Postgres as role `fitness_plugin`. After each sync verify fitness-db `describe_schema` still connects. `python-runner` and `coder` must stay off that network.
   - `scripts/pg-backup.sh` keeps the `solonbot-` backup filename prefix, because existing deployments' backups use it.
   - `POSTGRES_PASSWORD` is required, with no `stavrobot` fallback, in `docker-compose.yml`, `docker-compose.harbormaster.yml` and `env.example`.
+- Per-instance override: `docker-compose.override.yml` (gitignored, untracked) attaches `plugin-runner` to the external `household-db` network and mounts `./data/plugin-ssh:/root/.ssh:ro` (read-only GitHub deploy key `id_ed25519` plus `known_hosts`, no ssh config file) so plugins can be cloned over ssh://. It lives in an untracked override rather than `docker-compose.yml` because it is specific to this deployment and keeps upstream syncs clean. `python-runner` and `coder` must stay off `household-db`.
 
 ## Architecture reference
 
