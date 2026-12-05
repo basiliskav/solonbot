@@ -1,4 +1,4 @@
-> **Solonbot** is a fork of [Stavrobot](https://github.com/skorokithakis/stavrobot), maintained at [basiliskav/solonbot](https://github.com/basiliskav/solonbot). It is periodically synced with upstream. The rest of this README is upstream's documentation and refers to the project as Stavrobot.
+> **Solonbot** is a fork of [Stavrobot](https://github.com/skorokithakis/stavrobot), maintained at [basiliskav/solonbot](https://github.com/basiliskav/solonbot). It is periodically synced with upstream. The rest of this README is upstream's documentation and refers to the project as Stavrobot. In Solonbot, `POSTGRES_PASSWORD` is required and `docker compose` refuses to start without it. Existing deployments must set it to their current database password, since changing the env var does not change the password of an existing database.
 
 # Stavrobot
 
