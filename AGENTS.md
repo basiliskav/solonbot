@@ -7,9 +7,12 @@ The project's GitHub URL is https://github.com/skorokithakis/stavrobot/.
 ## Fork
 
 - This repository is Solonbot, a fork. Remote `origin` is https://github.com/basiliskav/solonbot (push here). Remote `upstream` is https://github.com/skorokithakis/stavrobot (never push or open PRs there). The upstream URL above refers to the original project.
-- Syncing: `git fetch upstream`, then merge `upstream/master` into `master` (do not rebase; history is already published). For conflicts, take upstream's side. After syncing, `git diff upstream/master` should show only the fork files (this section, the README notice, the `ARCHITECTURE.md` database-network text, `docker-compose.yml`, and `.gnosis/entries.jsonl`).
-- The fork no longer renames anything: all names, log tags, Postgres defaults, backup prefixes and UI text stay as upstream. The bot's name is set via `customPrompt` in `config.toml` (e.g. `Your name is Solonbot.`). Existing deployments set the `POSTGRES_USER`, `POSTGRES_DB` and `POSTGRES_PASSWORD` env vars to their existing database values.
-- Only fork-specific change: `plugin-runner` joins the `database` network in `docker-compose.yml` (in addition to default) so the fitness-db plugin can reach Postgres as role `fitness_plugin`. Keep it on upstream syncs, and after each sync verify fitness-db `describe_schema` still connects. `python-runner` and `coder` must stay off that network.
+- Syncing: `git fetch upstream`, then merge `upstream/master` into `master` (do not rebase; history is already published). For conflicts, take upstream's side. After syncing, `git diff upstream/master` should show only the fork files (this section, the README notice, the `ARCHITECTURE.md` database-network text, `docker-compose.yml`, `docker-compose.harbormaster.yml`, `env.example`, `scripts/pg-backup.sh`, and `.gnosis/entries.jsonl`).
+- The fork no longer renames anything: all names, log tags, Postgres defaults, and UI text stay as upstream, except for the backup prefix and Postgres password noted below. The bot's name is set via `customPrompt` in `config.toml` (e.g. `Your name is Solonbot.`). Existing deployments set the `POSTGRES_USER`, `POSTGRES_DB` and `POSTGRES_PASSWORD` env vars to their existing database values.
+- Fork-specific changes (keep them on upstream syncs):
+  - `plugin-runner` joins the `database` network in `docker-compose.yml` (in addition to default) so the fitness-db plugin can reach Postgres as role `fitness_plugin`. After each sync verify fitness-db `describe_schema` still connects. `python-runner` and `coder` must stay off that network.
+  - `scripts/pg-backup.sh` keeps the `solonbot-` backup filename prefix, because existing deployments' backups use it.
+  - `POSTGRES_PASSWORD` is required, with no `stavrobot` fallback, in `docker-compose.yml`, `docker-compose.harbormaster.yml` and `env.example`.
 
 ## Architecture reference
 
