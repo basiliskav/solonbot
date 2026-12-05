@@ -4,16 +4,27 @@ import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
 
-import { loadBundles, getBundles, findBundle, findTool, readJsonFile } from "./bundle-registry.js";
+import {
+  loadBundles,
+  getBundles,
+  findBundle,
+  findTool,
+  resolveConfigSchema,
+} from "./bundle-registry.js";
+import { readPluginConfig } from "./plugin-config.js";
+import { readPluginPermissions } from "./plugin-permissions.js";
 import { callTool, connect, translateCallToolResult } from "./mcp-client.js";
 import { getPluginUserIds } from "./plugin-user.js";
 import {
   runScript,
-  scanPluginTempDir,
+  scanRunOutputDir,
   postCallback,
   setAppPassword,
   isTransportedFile,
   createRunTempDir,
+  getRunInputDir,
+  getRunOutputDir,
+  handOffRunInputDir,
   removeRunTempDir,
   removeLegacyPluginTempDir,
   removeStaleRunTempDirs,
@@ -64,29 +75,20 @@ function checkToolPermissions(
   toolName: string,
   response: http.ServerResponse,
 ): boolean {
-  // Read permissions fresh from config.json so changes take effect without a
-  // restart. Fall back to ["*"] if the value is missing or malformed.
-  const configPath = path.join(bundleDir, "config.json");
-  const rawConfig = readJsonFile(configPath);
-  const configObject =
-    typeof rawConfig === "object" && rawConfig !== null
-      ? (rawConfig as Record<string, unknown>)
-      : {};
-  const rawPermissions = configObject["permissions"];
-  const permissions: string[] =
-    Array.isArray(rawPermissions) && rawPermissions.every((item) => typeof item === "string")
-      ? (rawPermissions as string[])
-      : ["*"];
+  // Read permissions fresh on every call so changes take effect without a
+  // restart. A missing file means the plugin has never been restricted, and
+  // an unreadable or malformed one denies the call.
+  const permissions = readPluginPermissions(path.dirname(bundleDir), bundleName) ?? ["*"];
 
   if (permissions.length === 0) {
-    console.log(`[solonbot-plugin-runner] Tool ${bundleName}/${toolName} rejected: plugin is disabled`);
+    console.log(`[stavrobot-plugin-runner] Tool ${bundleName}/${toolName} rejected: plugin is disabled`);
     response.writeHead(403, { "Content-Type": "application/json" });
     response.end(JSON.stringify({ error: "Plugin is disabled" }));
     return false;
   }
 
   if (!permissions.includes("*") && !permissions.includes(toolName)) {
-    console.log(`[solonbot-plugin-runner] Tool ${bundleName}/${toolName} rejected: not in permissions list`);
+    console.log(`[stavrobot-plugin-runner] Tool ${bundleName}/${toolName} rejected: not in permissions list`);
     response.writeHead(403, { "Content-Type": "application/json" });
     response.end(JSON.stringify({ error: "Tool not permitted" }));
     return false;
@@ -123,7 +125,7 @@ function loadAppPassword(): void {
   }
   appPassword = match[1];
   setAppPassword(appPassword);
-  console.log("[solonbot-plugin-runner] App password loaded from config.toml");
+  console.log("[stavrobot-plugin-runner] App password loaded from config.toml");
 }
 
 // This endpoint returns config values that may contain secrets (API keys, tokens).
@@ -139,12 +141,13 @@ function handleGetBundleConfig(bundleName: string, response: http.ServerResponse
     return;
   }
 
-  const schema = bundle.manifest.config ?? {};
+  // The app renders one input per field from this schema, so resolve the
+  // effective type here rather than making the app repeat the legacy rules.
+  const schema = resolveConfigSchema(bundleName, bundle.manifest.config);
   const configPath = path.join(bundle.bundleDir, "config.json");
-  const rawValues = readJsonFile(configPath);
-  const values = typeof rawValues === "object" && rawValues !== null ? rawValues : {};
+  const values = readPluginConfig(configPath) ?? {};
 
-  console.log(`[solonbot-plugin-runner] Returning config for bundle "${bundleName}"`);
+  console.log(`[stavrobot-plugin-runner] Returning config for bundle "${bundleName}"`);
   response.writeHead(200, { "Content-Type": "application/json" });
   response.end(JSON.stringify({ schema, values }));
 }
@@ -181,7 +184,7 @@ async function handleGetBundle(bundleName: string, response: http.ServerResponse
     } catch (error) {
       connectionError = error instanceof Error ? error.message : String(error);
       console.warn(
-        `[solonbot-plugin-runner] Could not connect MCP server for "${bundleName}": ${connectionError}`
+        `[stavrobot-plugin-runner] Could not connect MCP server for "${bundleName}": ${connectionError}`
       );
     }
     loadBundles();
@@ -241,7 +244,7 @@ async function handleRunMcpTool(
   const args = parsedBody as Record<string, unknown>;
   const source = `plugin:${bundleName}/${toolName}`;
 
-  console.log(`[solonbot-plugin-runner] Running MCP tool: ${bundleName}/${toolName}`);
+  console.log(`[stavrobot-plugin-runner] Running MCP tool: ${bundleName}/${toolName}`);
 
   const controller = new AbortController();
   let totalTimedOut = false;
@@ -263,7 +266,7 @@ async function handleRunMcpTool(
   } catch (error) {
     clearTimeout(totalTimer);
     const errorMessage = error instanceof Error ? error.message : String(error);
-    console.error(`[solonbot-plugin-runner] MCP tool ${bundleName}/${toolName} failed: ${errorMessage}`);
+    console.error(`[stavrobot-plugin-runner] MCP tool ${bundleName}/${toolName} failed: ${errorMessage}`);
     response.writeHead(500, { "Content-Type": "application/json" });
     response.end(JSON.stringify({ success: false, error: errorMessage }));
     return;
@@ -274,7 +277,7 @@ async function handleRunMcpTool(
     const translated = translateCallToolResult(syncResult);
 
     if (!translated.success) {
-      console.error(`[solonbot-plugin-runner] MCP tool ${bundleName}/${toolName} failed: ${translated.error}`);
+      console.error(`[stavrobot-plugin-runner] MCP tool ${bundleName}/${toolName} failed: ${translated.error}`);
       response.writeHead(500, { "Content-Type": "application/json" });
       response.end(JSON.stringify({ success: false, error: translated.error }));
       return;
@@ -285,13 +288,13 @@ async function handleRunMcpTool(
       responseBody["files"] = translated.files;
     }
 
-    console.log(`[solonbot-plugin-runner] MCP tool ${bundleName}/${toolName} completed successfully`);
+    console.log(`[stavrobot-plugin-runner] MCP tool ${bundleName}/${toolName} completed successfully`);
     response.writeHead(200, { "Content-Type": "application/json" });
     response.end(JSON.stringify(responseBody));
     return;
   }
 
-  console.log(`[solonbot-plugin-runner] MCP tool ${bundleName}/${toolName} still running; responding 202`);
+  console.log(`[stavrobot-plugin-runner] MCP tool ${bundleName}/${toolName} still running; responding 202`);
   response.writeHead(202, { "Content-Type": "application/json" });
   response.end(JSON.stringify({ status: "running" }));
 
@@ -303,7 +306,7 @@ async function handleRunMcpTool(
 
       if (translated.success) {
         console.log(
-          `[solonbot-plugin-runner] Async MCP tool ${bundleName}/${toolName} completed successfully`
+          `[stavrobot-plugin-runner] Async MCP tool ${bundleName}/${toolName} completed successfully`
         );
         await postCallback(
           source,
@@ -314,7 +317,7 @@ async function handleRunMcpTool(
       }
 
       console.error(
-        `[solonbot-plugin-runner] Async MCP tool ${bundleName}/${toolName} failed: ${translated.error}`
+        `[stavrobot-plugin-runner] Async MCP tool ${bundleName}/${toolName} failed: ${translated.error}`
       );
       await postCallback(
         source,
@@ -326,7 +329,7 @@ async function handleRunMcpTool(
       const errorText = totalTimedOut
         ? `Tool "${toolName}" (plugin "${bundleName}") exceeded the timeout of ${ASYNC_TIMEOUT_MS / 1000} seconds`
         : errorMessage;
-      console.error(`[solonbot-plugin-runner] Async MCP tool ${bundleName}/${toolName} failed: ${errorText}`);
+      console.error(`[stavrobot-plugin-runner] Async MCP tool ${bundleName}/${toolName} failed: ${errorText}`);
       await postCallback(
         source,
         `The run of tool "${toolName}" (plugin "${bundleName}") failed:\n\`\`\`\n${errorText}\n\`\`\``
@@ -363,7 +366,7 @@ export async function handleRunTool(
       await connect(bundleName);
     } catch (error) {
       const errorMessage = error instanceof Error ? error.message : String(error);
-      console.error(`[solonbot-plugin-runner] Could not connect MCP server for "${bundleName}": ${errorMessage}`);
+      console.error(`[stavrobot-plugin-runner] Could not connect MCP server for "${bundleName}": ${errorMessage}`);
       response.writeHead(500, { "Content-Type": "application/json" });
       response.end(JSON.stringify({ success: false, error: `Could not connect to MCP server: ${errorMessage}` }));
       return;
@@ -403,13 +406,15 @@ export async function handleRunTool(
   const { toolDir, manifest } = tool;
 
   console.log(
-    `[solonbot-plugin-runner] Running tool: ${bundleName}/${toolName}, entrypoint: ${manifest.entrypoint}, async: ${manifest.async === true}`
+    `[stavrobot-plugin-runner] Running tool: ${bundleName}/${toolName}, entrypoint: ${manifest.entrypoint}, async: ${manifest.async === true}`
   );
 
   const entrypoint = path.join(toolDir, manifest.entrypoint);
   const { uid, gid } = getPluginUserIds(bundleName);
 
   const runTempDir = createRunTempDir(uid, gid);
+  const inputDir = getRunInputDir(runTempDir);
+  const outputDir = getRunOutputDir(runTempDir);
 
   // Every early return after this point must remove the run temp directory.
   const failRun = (statusCode: number, body: Record<string, unknown>): void => {
@@ -424,8 +429,8 @@ export async function handleRunTool(
   };
 
   // Attempt to parse the body as JSON and materialize any file parameters into
-  // the temp directory. If parsing fails, pass the raw body through unchanged
-  // so non-JSON tools continue to work.
+  // the run's input directory. If parsing fails, pass the raw body through
+  // unchanged so non-JSON tools continue to work.
   let stdinBody = body;
   let parsedBody: unknown;
   try {
@@ -452,24 +457,22 @@ export async function handleRunTool(
 
       try {
         for (const [paramName, file] of fileEntries) {
-          const filePath = path.join(runTempDir, file.filename);
-          // Reject filenames that escape the temp directory (e.g. "../../../etc/passwd").
-          if (!filePath.startsWith(runTempDir + path.sep) && filePath !== runTempDir) {
+          const filePath = path.join(inputDir, file.filename);
+          // Reject filenames that escape the input directory (e.g. "../../../etc/passwd").
+          if (!filePath.startsWith(inputDir + path.sep) && filePath !== inputDir) {
             failRun(400, { error: `Invalid filename in file parameter "${paramName}"` });
             return;
           }
           const fileData = Buffer.from(file.data, "base64");
           fs.writeFileSync(filePath, fileData);
-          fs.chownSync(filePath, uid, gid);
           params[paramName] = filePath;
-          console.log(`[solonbot-plugin-runner] Materialized input file for param "${paramName}": ${filePath} (${fileData.length} bytes)`);
+          console.log(`[stavrobot-plugin-runner] Materialized input file for param "${paramName}": ${filePath} (${fileData.length} bytes)`);
         }
+        stdinBody = JSON.stringify(params);
       } catch (error) {
         removeRunTempDir(runTempDir);
         throw error;
       }
-
-      stdinBody = JSON.stringify(params);
     }
 
     // Validate parameters: reject unknown keys and wrong types. File params are
@@ -523,6 +526,17 @@ export async function handleRunTool(
     }
   }
 
+  // The input directory is created root-owned and stays that way while input
+  // files are written into it, so a lingering process from an earlier run of
+  // this plugin cannot plant a symlink for the root runner to follow. Hand it
+  // to the plugin user only now, immediately before the script starts.
+  try {
+    handOffRunInputDir(runTempDir, uid, gid);
+  } catch (error) {
+    removeRunTempDir(runTempDir);
+    throw error;
+  }
+
   if (manifest.async === true) {
     response.writeHead(202, { "Content-Type": "application/json" });
     response.end(JSON.stringify({ status: "running" }));
@@ -534,7 +548,7 @@ export async function handleRunTool(
         result = await runScript(entrypoint, toolDir, uid, gid, stdinBody, ASYNC_TIMEOUT_MS, runTempDir);
       } catch (error) {
         const errorMessage = error instanceof Error ? error.message : String(error);
-        console.error(`[solonbot-plugin-runner] Async tool ${bundleName}/${toolName} threw unexpectedly: ${errorMessage}`);
+        console.error(`[stavrobot-plugin-runner] Async tool ${bundleName}/${toolName} threw unexpectedly: ${errorMessage}`);
         finishRun();
         await postCallback(
           source,
@@ -544,16 +558,30 @@ export async function handleRunTool(
       }
 
       let files: TransportedFile[] = [];
+      let outputError: string | undefined;
       try {
         if (result.success) {
-          files = scanPluginTempDir(runTempDir, bundleName);
+          files = scanRunOutputDir(outputDir, bundleName);
         }
+      } catch (error) {
+        outputError = error instanceof Error ? error.message : String(error);
+        console.error(
+          `[stavrobot-plugin-runner] Failed to collect output files for async tool ${bundleName}/${toolName}: ${outputError}`
+        );
       } finally {
         finishRun();
       }
 
+      if (outputError !== undefined) {
+        await postCallback(
+          source,
+          `The run of tool "${toolName}" (plugin "${bundleName}") failed:\n\`\`\`\n${outputError}\n\`\`\``
+        );
+        return;
+      }
+
       if (result.success) {
-        console.log(`[solonbot-plugin-runner] Async tool ${bundleName}/${toolName} completed successfully`);
+        console.log(`[stavrobot-plugin-runner] Async tool ${bundleName}/${toolName} completed successfully`);
         await postCallback(
           source,
           `The run of tool "${toolName}" (plugin "${bundleName}") returned:\n\`\`\`\n${result.output}\n\`\`\``,
@@ -564,7 +592,7 @@ export async function handleRunTool(
         const errorText = result.timedOut === true
           ? `Tool "${toolName}" (plugin "${bundleName}") exceeded the timeout of ${ASYNC_TIMEOUT_MS / 1000} seconds`
           : (result.error ?? result.output);
-        console.error(`[solonbot-plugin-runner] Async tool ${bundleName}/${toolName} failed: ${errorText}`);
+        console.error(`[stavrobot-plugin-runner] Async tool ${bundleName}/${toolName} failed: ${errorText}`);
         await postCallback(
           source,
           `The run of tool "${toolName}" (plugin "${bundleName}") failed:\n\`\`\`\n${errorText}\n\`\`\``
@@ -577,25 +605,39 @@ export async function handleRunTool(
 
   let result: ScriptResult;
   let files: TransportedFile[] = [];
+  let outputError: string | undefined;
   try {
     result = await runScript(entrypoint, toolDir, uid, gid, stdinBody, TOOL_TIMEOUT_MS, runTempDir);
     if (result.success) {
-      files = scanPluginTempDir(runTempDir, bundleName);
+      try {
+        files = scanRunOutputDir(outputDir, bundleName);
+      } catch (error) {
+        outputError = error instanceof Error ? error.message : String(error);
+      }
     }
   } finally {
     finishRun();
   }
 
+  if (outputError !== undefined) {
+    console.error(
+      `[stavrobot-plugin-runner] Failed to collect output files for tool ${bundleName}/${toolName}: ${outputError}`
+    );
+    response.writeHead(500, { "Content-Type": "application/json" });
+    response.end(JSON.stringify({ success: false, error: `Failed to collect output files: ${outputError}` }));
+    return;
+  }
+
   if (!result.success) {
     if (result.spawnFailed === true) {
-      console.error(`[solonbot-plugin-runner] Tool ${bundleName}/${toolName} failed to spawn: ${result.error}`);
+      console.error(`[stavrobot-plugin-runner] Tool ${bundleName}/${toolName} failed to spawn: ${result.error}`);
       response.writeHead(500, { "Content-Type": "application/json" });
       response.end(JSON.stringify({ success: false, error: result.error }));
       return;
     }
 
     if (result.timedOut === true) {
-      console.error(`[solonbot-plugin-runner] Tool ${bundleName}/${toolName} timed out after ${TOOL_TIMEOUT_MS}ms`);
+      console.error(`[stavrobot-plugin-runner] Tool ${bundleName}/${toolName} timed out after ${TOOL_TIMEOUT_MS}ms`);
       response.writeHead(500, { "Content-Type": "application/json" });
       response.end(JSON.stringify({ success: false, error: "Tool execution timed out" }));
       return;
@@ -603,7 +645,7 @@ export async function handleRunTool(
 
     // Include both streams: the script may write error details to stdout
     // (e.g., JSON error objects) while uv or other tooling writes to stderr.
-    console.error(`[solonbot-plugin-runner] Tool ${bundleName}/${toolName} failed: ${result.error}`);
+    console.error(`[stavrobot-plugin-runner] Tool ${bundleName}/${toolName} failed: ${result.error}`);
     response.writeHead(500, { "Content-Type": "application/json" });
     response.end(JSON.stringify({ success: false, error: result.error }));
     return;
@@ -616,12 +658,12 @@ export async function handleRunTool(
     output = result.output;
   }
 
-  console.log(`[solonbot-plugin-runner] Tool ${bundleName}/${toolName} completed successfully`);
+  console.log(`[stavrobot-plugin-runner] Tool ${bundleName}/${toolName} completed successfully`);
   response.writeHead(200, { "Content-Type": "application/json" });
 
   const responseBody: Record<string, unknown> = { success: true, output };
   if (files.length > 0) {
-    console.log(`[solonbot-plugin-runner] Tool ${bundleName}/${toolName} produced ${files.length} file(s) for transport`);
+    console.log(`[stavrobot-plugin-runner] Tool ${bundleName}/${toolName} produced ${files.length} file(s) for transport`);
     responseBody["files"] = files;
   }
 
@@ -635,7 +677,7 @@ async function handleRequest(
   const url = request.url ?? "/";
   const method = request.method ?? "GET";
 
-  console.log(`[solonbot-plugin-runner] ${method} ${url}`);
+  console.log(`[stavrobot-plugin-runner] ${method} ${url}`);
 
   if (appPassword === undefined) {
     response.writeHead(500, { "Content-Type": "application/json" });
@@ -717,7 +759,7 @@ async function handleRequest(
     response.writeHead(404, { "Content-Type": "application/json" });
     response.end(JSON.stringify({ error: "Not found" }));
   } catch (error) {
-    console.error("[solonbot-plugin-runner] Error handling request:", error);
+    console.error("[stavrobot-plugin-runner] Error handling request:", error);
     const errorMessage = error instanceof Error ? error.message : String(error);
     response.writeHead(500, { "Content-Type": "application/json" });
     response.end(JSON.stringify({ error: errorMessage }));
@@ -737,7 +779,7 @@ async function main(): Promise<void> {
 
   const port = process.env.PORT ? parseInt(process.env.PORT, 10) : 3003;
   server.listen(port, () => {
-    console.log(`[solonbot-plugin-runner] Server listening on port ${port}`);
+    console.log(`[stavrobot-plugin-runner] Server listening on port ${port}`);
   });
 }
 

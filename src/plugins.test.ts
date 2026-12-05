@@ -69,7 +69,7 @@ function makeConfig(overrides: Partial<Config> = {}): Config {
     baseSystemPrompt: "You are a bot.",
     compactionPrompt: "Compact.",
     compactionBulletPrompt: "Compact.",
-    baseAgentPrompt: "You are Solonbot.",
+    baseAgentPrompt: "You are Stavrobot.",
     owner: { name: "Owner" },
     ...overrides,
   } as Config;
@@ -107,15 +107,125 @@ describe("handlePluginConfigRequest", (): void => {
     expect(response.statusCode).toBe(200);
     const parsed = JSON.parse(response.body!);
     expect(parsed.schema).toEqual({
-      serverUrl: { description: "The server address.", required: true },
-      apiKey: { description: "The API key.", required: true },
-      defaultCalendar: { description: "Calendar to use.", required: false },
+      serverUrl: { description: "The server address.", required: true, type: "secret" },
+      apiKey: { description: "The API key.", required: true, type: "secret" },
+      defaultCalendar: { description: "Calendar to use.", required: false, type: "secret" },
     });
     expect(parsed.set).toEqual({ serverUrl: true, apiKey: true, defaultCalendar: false });
+    expect(parsed.values).toEqual({});
     expect(response.body).not.toContain("super-secret-token");
     expect(response.body).not.toContain("dav.example.com");
     expect(response.body).not.toContain("permissions");
     expect(response.headers["Cache-Control"]).toBe("no-store");
+  });
+
+  it("passes types through and returns values only for non-secret fields", async (): Promise<void> => {
+    mockFetch(
+      200,
+      JSON.stringify({
+        schema: {
+          region: { description: "Region.", required: false, type: "text" },
+          username: { description: "Username.", required: false, type: "text" },
+          missingUsername: { description: "Unset username.", required: false, type: "text" },
+          apiKey: { description: "API key.", required: true },
+          booleanFlag: { description: "Boolean flag.", required: false, type: "boolean" },
+          count: { description: "Count.", required: false, type: "number" },
+          mode: { description: "Mode.", required: false, type: "select", options: ["fast", "slow"] },
+          unknownType: { description: "Unknown type.", required: false, type: "colour" },
+          brokenSelect: { description: "Broken select.", required: false, type: "select", options: [] },
+          emptyOptionSelect: {
+            description: "Empty option select.",
+            required: false,
+            type: "select",
+            options: ["fast", ""],
+          },
+        },
+        values: {
+          region: "eu-west-1",
+          username: "stavros",
+          apiKey: "key-secret-value",
+          booleanFlag: true,
+          count: 3,
+          mode: "fast",
+          unknownType: "unknown-secret-value",
+          brokenSelect: "broken-secret-value",
+          emptyOptionSelect: "empty-option-secret-value",
+        },
+      }),
+    );
+    const response = makeMockResponse();
+
+    await handlePluginConfigRequest(
+      response as unknown as http.ServerResponse,
+      "calendar",
+      "test-password",
+    );
+
+    expect(response.statusCode).toBe(200);
+    const parsed = JSON.parse(response.body!);
+    expect(parsed.schema).toEqual({
+      region: { description: "Region.", required: false, type: "text" },
+      username: { description: "Username.", required: false, type: "text" },
+      missingUsername: { description: "Unset username.", required: false, type: "text" },
+      apiKey: { description: "API key.", required: true, type: "secret" },
+      booleanFlag: { description: "Boolean flag.", required: false, type: "boolean" },
+      count: { description: "Count.", required: false, type: "number" },
+      mode: { description: "Mode.", required: false, type: "select", options: ["fast", "slow"] },
+      unknownType: { description: "Unknown type.", required: false, type: "secret" },
+      brokenSelect: { description: "Broken select.", required: false, type: "secret" },
+      emptyOptionSelect: { description: "Empty option select.", required: false, type: "secret" },
+    });
+    expect(parsed.set).toEqual({
+      region: true,
+      username: true,
+      missingUsername: false,
+      apiKey: true,
+      booleanFlag: true,
+      count: true,
+      mode: true,
+      unknownType: true,
+      brokenSelect: true,
+      emptyOptionSelect: true,
+    });
+    expect(parsed.values).toEqual({
+      region: "eu-west-1",
+      username: "stavros",
+      booleanFlag: true,
+      count: 3,
+      mode: "fast",
+    });
+    const secretValues = [
+      "key-secret-value",
+      "unknown-secret-value",
+      "broken-secret-value",
+      "empty-option-secret-value",
+    ];
+    for (const secretValue of secretValues) {
+      expect(response.body).not.toContain(secretValue);
+    }
+  });
+
+  it("defaults the type to secret when the manifest omits it", async (): Promise<void> => {
+    mockFetch(
+      200,
+      JSON.stringify({
+        schema: { region: { description: "Region.", required: false } },
+        values: { region: "eu-west-1" },
+      }),
+    );
+    const response = makeMockResponse();
+
+    await handlePluginConfigRequest(
+      response as unknown as http.ServerResponse,
+      "calendar",
+      "test-password",
+    );
+
+    expect(response.statusCode).toBe(200);
+    const parsed = JSON.parse(response.body!);
+    expect(parsed.schema.region.type).toBe("secret");
+    expect(parsed.values).toEqual({});
+    expect(response.body).not.toContain("eu-west-1");
   });
 
   it("drops manifest defaults so they never reach the browser", async (): Promise<void> => {
@@ -136,8 +246,9 @@ describe("handlePluginConfigRequest", (): void => {
 
     expect(response.statusCode).toBe(200);
     const parsed = JSON.parse(response.body!);
-    expect(parsed.schema.apiKey).toEqual({ description: "Key.", required: false });
+    expect(parsed.schema.apiKey).toEqual({ description: "Key.", required: false, type: "secret" });
     expect(parsed.set).toEqual({ apiKey: false });
+    expect(parsed.values).toEqual({});
     expect(response.body).not.toContain("leaked-default");
   });
 

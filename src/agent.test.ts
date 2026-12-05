@@ -37,7 +37,6 @@ vi.mock("./database.js", () => ({
 }));
 vi.mock("./config.js", () => ({
   loadPostgresConfig: vi.fn().mockReturnValue({}),
-  OWNER_CHANNELS: [],
 }));
 vi.mock("./log.js", () => ({
   log: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
@@ -70,13 +69,14 @@ vi.mock("./search.js", () => ({ createSearchTool: vi.fn().mockReturnValue(makeMi
 vi.mock("./upload-tools.js", () => ({ createManageUploadsTool: vi.fn().mockReturnValue(makeMinimalTool("manage_uploads")) }));
 vi.mock("./telegram.js", () => ({ convertMarkdownToTelegramHtml: vi.fn() }));
 vi.mock("./toon.js", () => ({ encodeToToon: vi.fn() }));
-vi.mock("./signal.js", () => ({ sendSignalMessage: vi.fn() }));
-vi.mock("./telegram-api.js", () => ({ sendTelegramMessage: vi.fn() }));
+vi.mock("./signal.js", () => ({ sendSignalMessage: vi.fn(), sendSignalTyping: vi.fn() }));
+vi.mock("./telegram-api.js", () => ({ sendTelegramMessage: vi.fn(), sendTelegramTyping: vi.fn() }));
 vi.mock("./internal-fetch.js", () => ({ internalFetch: vi.fn() }));
 vi.mock("./whatsapp-api.js", () => ({
   getWhatsappSocket: vi.fn(),
   e164ToJid: vi.fn(),
   sendWhatsappTextMessage: vi.fn(),
+  sendWhatsappPresence: vi.fn(),
 }));
 vi.mock("./email-api.js", () => ({ sendEmail: vi.fn() }));
 vi.mock("./temp-dir.js", () => ({ TEMP_ATTACHMENTS_DIR: "/tmp/attachments" }));
@@ -260,9 +260,16 @@ vi.mock("@earendil-works/pi-agent-core", () => ({
 }));
 
 // Helper to build a minimal assistant message without filling in all required
-// fields that the serializer never reads (api, provider, model, usage).
+// fields that the serializer never reads (api, provider, model). Usage and
+// timestamp are present because the usage logging reads them.
 function assistantMessage(content: AgentMessage["content"]): AgentMessage {
-  return { role: "assistant", content, stopReason: "stop" } as unknown as AgentMessage;
+  return {
+    role: "assistant",
+    content,
+    stopReason: "stop",
+    usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+    timestamp: 0,
+  } as unknown as AgentMessage;
 }
 
 // Helper to build a minimal tool result message.
@@ -1680,7 +1687,16 @@ describe("handlePrompt — nudge for silent chat-triggered subagents", () => {
   }
 
   function assistantEvent(content: unknown[], stopReason: string = "stop"): unknown {
-    return { type: "message_end", message: { role: "assistant", content, stopReason } };
+    return {
+      type: "message_end",
+      message: {
+        role: "assistant",
+        content,
+        stopReason,
+        usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+        timestamp: 0,
+      },
+    };
   }
 
   it("does not nudge when the subagent already called a send tool", async () => {

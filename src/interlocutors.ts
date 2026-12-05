@@ -17,9 +17,10 @@ create — Create a new interlocutor.
   agent_id (optional): ID of the agent that handles inbound messages from this interlocutor. Required unless enabled is false.
   enabled (optional): Boolean. Whether the interlocutor is enabled. Defaults to true. An enabled interlocutor must have an agent_id.
   mentions_only (optional): Boolean. Only act on messages that address the bot. Defaults to false.
-  service (optional): Channel name, e.g. "signal", "telegram", or "email".
+  service (optional): Channel name, e.g. "signal", "telegram", "email", or "bot".
   identifier (optional): Channel-native ID, e.g. a Signal phone number or UUID, a
-    Telegram chat or group ID, a Signal group ID, or an email address.
+    Telegram chat or group ID, a Signal group ID, or an email address. For the service "bot"
+    (another owner's Stavrobot), the identifier is the host name of that bot, e.g. "bot.example.com".
   If service and identifier are provided, the identity is created along with the interlocutor.
   Both must be present or both absent.
   Returns the created interlocutor record.
@@ -36,9 +37,10 @@ delete — Remove all channel identities from an interlocutor (the interlocutor 
 
 add_identity — Add a channel identity to an existing interlocutor. Refuses to modify the owner's identities (those are managed by the config file).
   id (required): Interlocutor ID.
-  service (required): Channel name, e.g. "signal", "telegram", or "email".
+  service (required): Channel name, e.g. "signal", "telegram", "email", or "bot".
   identifier (required): Channel-native ID, e.g. a Signal phone number or UUID, a
-    Telegram chat or group ID, a Signal group ID, or an email address.
+    Telegram chat or group ID, a Signal group ID, or an email address. For the service "bot"
+    (another owner's Stavrobot), the identifier is the host name of that bot, e.g. "bot.example.com".
 
 remove_identity — Soft-delete a channel identity (nulls out the identifier, keeps the row). Refuses to modify the owner's identities.
   id (required): Interlocutor ID.
@@ -233,7 +235,7 @@ export function createManageInterlocutorsTool(pool: pg.Pool): AgentTool {
           client.release();
         }
 
-        log.info(`[solonbot] Interlocutor ${newId} created.`);
+        log.info(`[stavrobot] Interlocutor ${newId} created.`);
         const record = await fetchInterlocutorById(pool, newId);
         if (record === undefined) {
           return toolError(`Error: interlocutor ${newId} not found.`);
@@ -308,7 +310,7 @@ export function createManageInterlocutorsTool(pool: pg.Pool): AgentTool {
           values,
         );
 
-        log.info(`[solonbot] Interlocutor ${raw.id} updated.`);
+        log.info(`[stavrobot] Interlocutor ${raw.id} updated.`);
         const record = await fetchInterlocutorById(pool, raw.id);
         if (record === undefined) {
           return toolError(`Error: interlocutor ${raw.id} not found.`);
@@ -333,7 +335,7 @@ export function createManageInterlocutorsTool(pool: pg.Pool): AgentTool {
           [raw.id],
         );
 
-        log.info(`[solonbot] Identities removed from interlocutor ${raw.id}.`);
+        log.info(`[stavrobot] Identities removed from interlocutor ${raw.id}.`);
         const record = await fetchInterlocutorById(pool, raw.id);
         if (record === undefined) {
           return toolError(`Error: interlocutor ${raw.id} not found.`);
@@ -368,7 +370,7 @@ export function createManageInterlocutorsTool(pool: pg.Pool): AgentTool {
           return toolError(`Error: identity (${raw.service.trim()}, ${raw.identifier.trim()}) is already assigned to another interlocutor.`);
         }
 
-        log.info(`[solonbot] Identity added to interlocutor ${raw.id}.`);
+        log.info(`[stavrobot] Identity added to interlocutor ${raw.id}.`);
         const record = await fetchInterlocutorById(pool, raw.id);
         if (record === undefined) {
           return toolError(`Error: interlocutor ${raw.id} not found.`);
@@ -399,7 +401,7 @@ export function createManageInterlocutorsTool(pool: pg.Pool): AgentTool {
           [raw.id, raw.service.trim(), raw.identifier.trim()],
         );
 
-        log.info(`[solonbot] Identity removed from interlocutor ${raw.id}.`);
+        log.info(`[stavrobot] Identity removed from interlocutor ${raw.id}.`);
         const record = await fetchInterlocutorById(pool, raw.id);
         if (record === undefined) {
           return toolError(`Error: interlocutor ${raw.id} not found.`);

@@ -12,8 +12,15 @@ import {
   findBundle,
   isBundleManifest,
   readJsonFile,
+  resolveConfigField,
 } from "./bundle-registry.js";
 import { ensurePluginUser, removePluginUser, getPluginUserIds, derivePluginUsername } from "./plugin-user.js";
+import { readPluginConfig, writePluginConfig } from "./plugin-config.js";
+import {
+  isValidPermissions,
+  removePluginPermissions,
+  writePluginPermissions,
+} from "./plugin-permissions.js";
 import { connect, disconnect, parseMcpServerSpec } from "./mcp-client.js";
 import {
   runScript,
@@ -22,7 +29,13 @@ import {
   TOOL_TIMEOUT_MS,
   ASYNC_TIMEOUT_MS,
 } from "./script-runner.js";
-import type { BundleManifest, LoadedBundle, ToolManifest } from "./bundle-registry.js";
+import type {
+  BundleConfigField,
+  BundleManifest,
+  LoadedBundle,
+  ResolvedBundleConfigField,
+  ToolManifest,
+} from "./bundle-registry.js";
 import type { McpServerSpec } from "./mcp-client.js";
 import type { ScriptResult } from "./script-runner.js";
 
@@ -101,6 +114,23 @@ export function isEditable(pluginName: string, pluginsDir: string = PLUGINS_DIR)
   return !fs.existsSync(gitInstalledMarkerPath(pluginName, pluginsDir));
 }
 
+// Run git on an existing plugin checkout as the plugin's own user. The plugin
+// user owns .git/config, so settings such as core.fsmonitor or core.sshCommand
+// in it would run arbitrary commands, and they must not run as root in this
+// container. Git only reads config it can reach through HOME and the system
+// config, so HOME points at the plugin's own cache directory and the rest of
+// the runner's environment (root's HOME included) is withheld. The checkout is
+// owned by the plugin user, which is also what makes git accept it without a
+// safe.directory wildcard.
+function runPluginGit(pluginName: string, pluginDir: string, args: string[]): string {
+  const { uid, gid } = getPluginUserIds(pluginName);
+  const env: NodeJS.ProcessEnv = {
+    PATH: process.env["PATH"],
+    HOME: `/cache/${pluginName}/home`,
+  };
+  return execFileSync("git", ["-C", pluginDir, ...args], { uid, gid, env }).toString();
+}
+
 // Backfill markers for plugins that were git-installed before marker files
 // existed. Markers are written into a temporary sibling directory and renamed
 // into place, so the marker directory only appears once the scan is complete
@@ -147,7 +177,7 @@ export function migrateGitInstalledMarkers(pluginsDir: string = PLUGINS_DIR): vo
 
     if (fs.existsSync(path.join(bundleDir, ".git"))) {
       fs.writeFileSync(path.join(tempMarkerDir, entryName), "");
-      console.log(`[solonbot-plugin-runner] Marked plugin "${entryName}" as git-installed`);
+      console.log(`[stavrobot-plugin-runner] Marked plugin "${entryName}" as git-installed`);
     }
   }
 
@@ -197,7 +227,7 @@ export function migrateExistingPlugins(): void {
     // conforming name.
     if (!/^[a-z0-9-]+$/.test(pluginName)) {
       console.warn(
-        `[solonbot-plugin-runner] Skipping migration for plugin "${pluginName}": name does not match [a-z0-9-]+`
+        `[stavrobot-plugin-runner] Skipping migration for plugin "${pluginName}": name does not match [a-z0-9-]+`
       );
       continue;
     }
@@ -210,10 +240,10 @@ export function migrateExistingPlugins(): void {
       if (fs.existsSync(cacheDir)) {
         execFileSync("chown", ["-R", "-h", `${uid}:${gid}`, cacheDir], { stdio: "pipe" });
       }
-      console.log(`[solonbot-plugin-runner] Migrated plugin "${pluginName}" to user "${derivePluginUsername(pluginName)}"`);
+      console.log(`[stavrobot-plugin-runner] Migrated plugin "${pluginName}" to user "${derivePluginUsername(pluginName)}"`);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      console.error(`[solonbot-plugin-runner] Failed to migrate plugin "${pluginName}": ${message}`);
+      console.error(`[stavrobot-plugin-runner] Failed to migrate plugin "${pluginName}": ${message}`);
     }
   }
 }
@@ -246,7 +276,7 @@ async function runInitScript(
     throw new Error(`Init script declared in manifest not found or not executable: ${scriptPath}`);
   }
 
-  console.log(`[solonbot-plugin-runner] Running init script: ${scriptPath}`);
+  console.log(`[stavrobot-plugin-runner] Running init script: ${scriptPath}`);
 
   const result = await runScript(scriptPath, bundleDir, uid, gid, "", TOOL_TIMEOUT_MS);
 
@@ -254,7 +284,7 @@ async function runInitScript(
     throw new Error(result.error ?? result.output);
   }
 
-  console.log(`[solonbot-plugin-runner] Init script completed successfully: ${scriptPath}`);
+  console.log(`[stavrobot-plugin-runner] Init script completed successfully: ${scriptPath}`);
   return result.output;
 }
 
@@ -264,7 +294,7 @@ async function runInitScript(
 // Returns the set of keys that were written from defaults (may be empty).
 function applyConfigDefaults(
   bundleDir: string,
-  manifestConfig: Record<string, { description: string; required: boolean; default?: unknown }>,
+  manifestConfig: Record<string, BundleConfigField>,
   uid: number,
   gid: number,
 ): Set<string> {
@@ -280,11 +310,7 @@ function applyConfigDefaults(
   }
 
   const configPath = path.join(bundleDir, "config.json");
-  const existingConfig = readJsonFile(configPath);
-  const existingConfigObject =
-    typeof existingConfig === "object" && existingConfig !== null
-      ? (existingConfig as Record<string, unknown>)
-      : {};
+  const existingConfigObject = readPluginConfig(configPath) ?? {};
 
   // Existing values take precedence over defaults.
   const merged = { ...defaults, ...existingConfigObject };
@@ -300,12 +326,10 @@ function applyConfigDefaults(
     return appliedKeys;
   }
 
-  removeIfSymlink(configPath);
-  fs.writeFileSync(configPath, JSON.stringify(merged, null, 2));
-  fs.chownSync(configPath, uid, gid);
+  writePluginConfig(configPath, JSON.stringify(merged, null, 2), { uid, gid });
 
   console.log(
-    `[solonbot-plugin-runner] Applied default config keys for plugin in ${bundleDir}: ${[...appliedKeys].join(", ")}`
+    `[stavrobot-plugin-runner] Applied default config keys for plugin in ${bundleDir}: ${[...appliedKeys].join(", ")}`
   );
 
   return appliedKeys;
@@ -325,13 +349,13 @@ function runAsyncInit(
 ): void {
   const source = `plugin:${pluginName}/init`;
   void (async (): Promise<void> => {
-    console.log(`[solonbot-plugin-runner] Running async init script for "${pluginName}": ${entrypoint}`);
+    console.log(`[stavrobot-plugin-runner] Running async init script for "${pluginName}": ${entrypoint}`);
     let result: ScriptResult;
     try {
       result = await runScript(entrypoint, pluginDir, uid, gid, "", ASYNC_TIMEOUT_MS);
     } catch (error) {
       const errorMessage = error instanceof Error ? error.message : String(error);
-      console.error(`[solonbot-plugin-runner] Async init for "${pluginName}" threw unexpectedly: ${errorMessage}`);
+      console.error(`[stavrobot-plugin-runner] Async init for "${pluginName}" threw unexpectedly: ${errorMessage}`);
       await postCallback(
         source,
         `Init script for plugin "${pluginName}" failed:\n\`\`\`\n${errorMessage}\n\`\`\``
@@ -340,7 +364,7 @@ function runAsyncInit(
     }
 
     if (result.success) {
-      console.log(`[solonbot-plugin-runner] Async init for "${pluginName}" completed successfully`);
+      console.log(`[stavrobot-plugin-runner] Async init for "${pluginName}" completed successfully`);
       await postCallback(
         source,
         `Init script for plugin "${pluginName}" completed.\n${messageParts.join(" ")}\n\nInit output:\n\`\`\`\n${result.output}\n\`\`\``
@@ -349,7 +373,7 @@ function runAsyncInit(
       const errorText = result.timedOut === true
         ? `Init script for plugin "${pluginName}" exceeded the timeout of ${ASYNC_TIMEOUT_MS / 1000} seconds`
         : (result.error ?? result.output);
-      console.error(`[solonbot-plugin-runner] Async init for "${pluginName}" failed: ${errorText}`);
+      console.error(`[stavrobot-plugin-runner] Async init for "${pluginName}" failed: ${errorText}`);
       await postCallback(
         source,
         `Init script for plugin "${pluginName}" failed:\n\`\`\`\n${errorText}\n\`\`\``
@@ -409,6 +433,11 @@ export async function handleCreate(
   // behind; a newly created editable plugin must not inherit it.
   removeGitInstalledMarker(pluginName);
 
+  // The same applies to the permissions file: a recreated plugin must not
+  // inherit the permissions of the one deleted by hand, so it starts with
+  // every tool allowed like an installed or added one.
+  writePluginPermissions(PLUGINS_DIR, pluginName, ["*"]);
+
   fs.mkdirSync(destDir, { recursive: true });
 
   const manifest = { name: pluginName, description };
@@ -418,7 +447,7 @@ export async function handleCreate(
   execFileSync("chown", ["-R", `${uid}:${gid}`, destDir], { stdio: "pipe" });
   fs.chmodSync(destDir, 0o700);
 
-  console.log(`[solonbot-plugin-runner] Created local plugin "${pluginName}"`);
+  console.log(`[stavrobot-plugin-runner] Created local plugin "${pluginName}"`);
   response.writeHead(201, { "Content-Type": "application/json" });
   response.end(JSON.stringify({ message: `Plugin '${pluginName}' created successfully.` }));
 }
@@ -501,10 +530,11 @@ export async function handleAddMcp(
     config: MCP_CONFIG_SCHEMA,
   };
   fs.writeFileSync(path.join(destDir, "manifest.json"), JSON.stringify(manifest, null, 2));
-  fs.writeFileSync(
-    path.join(destDir, "config.json"),
-    JSON.stringify({ permissions: ["*"], server }, null, 2)
-  );
+  fs.writeFileSync(path.join(destDir, "config.json"), JSON.stringify({ server }, null, 2));
+  // A new plugin starts with every tool allowed. Writing the file now, rather
+  // than leaving it to the migration, keeps the migration from ever adopting
+  // a permissions value that the repository happens to ship.
+  writePluginPermissions(pluginsDir, pluginName, ["*"]);
 
   const { uid, gid } = ensurePluginUser(pluginName);
   execFileSync("chown", ["-R", `${uid}:${gid}`, destDir], { stdio: "pipe" });
@@ -525,12 +555,12 @@ export async function handleAddMcp(
     responseMessage += describeMcpTools(connection.tools);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    console.error(`[solonbot-plugin-runner] Could not connect MCP server for "${pluginName}": ${message}`);
+    console.error(`[stavrobot-plugin-runner] Could not connect MCP server for "${pluginName}": ${message}`);
     warnings.push(`Could not connect to the MCP server: ${message}`);
     responseMessage += " The server could not be connected to; fix its configuration and run update.";
   }
 
-  console.log(`[solonbot-plugin-runner] Added MCP plugin "${pluginName}"`);
+  console.log(`[stavrobot-plugin-runner] Added MCP plugin "${pluginName}"`);
   response.writeHead(200, { "Content-Type": "application/json" });
   response.end(JSON.stringify({ message: responseMessage, warnings }));
 }
@@ -574,11 +604,11 @@ export async function handleInstall(
   const tempDir = path.join(PLUGINS_DIR, `.tmp-install-${Date.now()}-${Math.random().toString(36).slice(2)}`);
 
   try {
-    console.log(`[solonbot-plugin-runner] Cloning ${url} to ${tempDir}`);
+    console.log(`[stavrobot-plugin-runner] Cloning ${url} to ${tempDir}`);
     execFileSync("git", ["clone", "--", url, tempDir]);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    console.error(`[solonbot-plugin-runner] Clone failed: ${message}`);
+    console.error(`[stavrobot-plugin-runner] Clone failed: ${message}`);
     fs.rmSync(tempDir, { recursive: true, force: true });
     response.writeHead(400, { "Content-Type": "application/json" });
     response.end(JSON.stringify({ error: `Failed to clone repository: ${message}` }));
@@ -636,6 +666,11 @@ export async function handleInstall(
   // The clone is in place, so it is now a git-installed plugin.
   writeGitInstalledMarker(pluginName);
 
+  // A new plugin starts with every tool allowed. Writing the file now, rather
+  // than leaving it to the migration, keeps the migration from ever adopting
+  // a permissions value that the cloned repository happens to ship.
+  writePluginPermissions(PLUGINS_DIR, pluginName, ["*"]);
+
   const { uid, gid } = ensurePluginUser(pluginName);
   execFileSync("chown", ["-R", "-h", `${uid}:${gid}`, destDir], { stdio: "pipe" });
   fs.chmodSync(destDir, 0o700);
@@ -648,7 +683,7 @@ export async function handleInstall(
       initOutput = await runInitScript(destDir, rawManifest, uid, gid);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      console.error(`[solonbot-plugin-runner] Init script failed for "${pluginName}": ${message}`);
+      console.error(`[stavrobot-plugin-runner] Init script failed for "${pluginName}": ${message}`);
       fs.rmSync(destDir, { recursive: true, force: true });
       removeGitInstalledMarker(pluginName);
       removePluginUser(pluginName);
@@ -720,7 +755,7 @@ export async function handleInstall(
 
   responseBody["message"] = messageParts.join(" ");
 
-  console.log(`[solonbot-plugin-runner] Installed plugin "${pluginName}"`);
+  console.log(`[stavrobot-plugin-runner] Installed plugin "${pluginName}"`);
   response.writeHead(200, { "Content-Type": "application/json" });
   response.end(JSON.stringify(responseBody));
 
@@ -735,7 +770,7 @@ async function handleUpdateMcp(
   bundle: LoadedBundle,
   response: http.ServerResponse,
 ): Promise<void> {
-  console.log(`[solonbot-plugin-runner] Updating MCP plugin "${pluginName}" in ${bundle.bundleDir}`);
+  console.log(`[stavrobot-plugin-runner] Updating MCP plugin "${pluginName}" in ${bundle.bundleDir}`);
 
   await disconnect(pluginName);
 
@@ -748,14 +783,14 @@ async function handleUpdateMcp(
     responseMessage = `MCP server plugin '${pluginName}' reconnected.` + describeMcpTools(connection.tools);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    console.error(`[solonbot-plugin-runner] Could not connect MCP server for "${pluginName}": ${message}`);
+    console.error(`[stavrobot-plugin-runner] Could not connect MCP server for "${pluginName}": ${message}`);
     warnings.push(`Could not connect to the MCP server: ${message}`);
     responseMessage = `MCP server plugin '${pluginName}' could not be connected to; fix its configuration and run update again.`;
   } finally {
     loadBundles();
   }
 
-  console.log(`[solonbot-plugin-runner] Updated MCP plugin "${pluginName}"`);
+  console.log(`[stavrobot-plugin-runner] Updated MCP plugin "${pluginName}"`);
   response.writeHead(200, { "Content-Type": "application/json" });
   response.end(
     JSON.stringify({
@@ -815,39 +850,35 @@ export async function handleUpdate(
     return;
   }
 
-  console.log(`[solonbot-plugin-runner] Updating plugin "${pluginName}" in ${pluginDir}`);
+  console.log(`[stavrobot-plugin-runner] Updating plugin "${pluginName}" in ${pluginDir}`);
 
   // Remember both the commit and the instructions before touching the checkout
   // so we can tell whether this update actually changed anything.
-  const oldHead = execFileSync("git", ["-C", pluginDir, "rev-parse", "HEAD"]).toString().trim();
+  const oldHead = runPluginGit(pluginName, pluginDir, ["rev-parse", "HEAD"]).trim();
   const previousRawManifest = readJsonFile(path.join(pluginDir, "manifest.json"));
   const previousInstructions = isBundleManifest(previousRawManifest)
     ? previousRawManifest.instructions
     : undefined;
 
-  execFileSync("git", ["-C", pluginDir, "fetch", "--all"]);
+  runPluginGit(pluginName, pluginDir, ["fetch", "--all"]);
   // Fix clones that have no origin/HEAD ref (for example, clones from a remote
   // that had no default branch at clone time) and follow a renamed default
   // branch. Without this, reset --hard origin/HEAD fails with "ambiguous
   // argument".
-  execFileSync("git", ["-C", pluginDir, "remote", "set-head", "origin", "--auto"]);
+  runPluginGit(pluginName, pluginDir, ["remote", "set-head", "origin", "--auto"]);
 
-  const targetHead = execFileSync("git", ["-C", pluginDir, "rev-parse", "origin/HEAD"])
-    .toString()
-    .trim();
+  const targetHead = runPluginGit(pluginName, pluginDir, ["rev-parse", "origin/HEAD"]).trim();
   let displayedChangelog: string[] = [];
   if (targetHead !== oldHead) {
     // Read a bounded changelog before the reset so a failure here leaves the
     // working tree untouched.
-    const changelogOutput = execFileSync("git", [
-      "-C",
-      pluginDir,
+    const changelogOutput = runPluginGit(pluginName, pluginDir, [
       "log",
       "--oneline",
       "-n",
       String(CHANGELOG_MAX_LINES + 1),
       `${oldHead}..origin/HEAD`,
-    ]).toString().trim();
+    ]).trim();
     const changelogLines = changelogOutput === "" ? [] : changelogOutput.split("\n");
     displayedChangelog = changelogLines.slice(0, CHANGELOG_MAX_LINES);
     if (changelogLines.length > CHANGELOG_MAX_LINES) {
@@ -855,16 +886,14 @@ export async function handleUpdate(
     }
   }
 
-  // Re-apply ownership after the git reset to fix any new/restored/changed files.
   const { uid, gid } = getPluginUserIds(pluginName);
 
-  execFileSync("git", ["-C", pluginDir, "reset", "--hard", "origin/HEAD"]);
-  execFileSync("chown", ["-R", "-h", `${uid}:${gid}`, pluginDir], { stdio: "pipe" });
-  const newHead = execFileSync("git", ["-C", pluginDir, "rev-parse", "HEAD"]).toString().trim();
+  runPluginGit(pluginName, pluginDir, ["reset", "--hard", "origin/HEAD"]);
+  const newHead = runPluginGit(pluginName, pluginDir, ["rev-parse", "HEAD"]).trim();
 
   if (newHead === oldHead) {
     console.log(
-      `[solonbot-plugin-runner] Plugin "${pluginName}" is already up to date at ${shortHash(newHead)}`
+      `[stavrobot-plugin-runner] Plugin "${pluginName}" is already up to date at ${shortHash(newHead)}`
     );
     response.writeHead(200, { "Content-Type": "application/json" });
     response.end(
@@ -889,17 +918,16 @@ export async function handleUpdate(
 
   let initOutput: string | null = null;
   if (!isBundleManifest(updatedRawManifest)) {
-    console.warn(`[solonbot-plugin-runner] Manifest invalid or missing after update for "${pluginName}"; skipping init`);
+    console.warn(`[stavrobot-plugin-runner] Manifest invalid or missing after update for "${pluginName}"; skipping init`);
   } else if (!isAsyncInit) {
     try {
       initOutput = await runInitScript(pluginDir, updatedRawManifest, uid, gid);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      console.error(`[solonbot-plugin-runner] Init script failed for "${pluginName}" during update: ${message}`);
+      console.error(`[stavrobot-plugin-runner] Init script failed for "${pluginName}" during update: ${message}`);
       // Roll the checkout back so the next update still sees a change and
       // retries the init instead of treating the broken commit as applied.
-      execFileSync("git", ["-C", pluginDir, "reset", "--hard", oldHead]);
-      execFileSync("chown", ["-R", "-h", `${uid}:${gid}`, pluginDir], { stdio: "pipe" });
+      runPluginGit(pluginName, pluginDir, ["reset", "--hard", oldHead]);
       response.writeHead(500, { "Content-Type": "application/json" });
       response.end(JSON.stringify({ error: `Init script failed: ${message}` }));
       return;
@@ -940,11 +968,7 @@ export async function handleUpdate(
   }
 
   if (updatedManifest?.config !== undefined) {
-    const existingConfig = readJsonFile(path.join(pluginDir, "config.json"));
-    const existingKeys =
-      typeof existingConfig === "object" && existingConfig !== null
-        ? new Set(Object.keys(existingConfig as Record<string, unknown>))
-        : new Set<string>();
+    const existingKeys = new Set(Object.keys(readPluginConfig(path.join(pluginDir, "config.json")) ?? {}));
 
     const missingConfig = Object.entries(updatedManifest.config)
       .filter(([key, meta]) => meta.required && !existingKeys.has(key))
@@ -969,7 +993,7 @@ export async function handleUpdate(
 
   responseBody["message"] = messageParts.join(" ");
 
-  console.log(`[solonbot-plugin-runner] Updated plugin "${pluginName}"`);
+  console.log(`[stavrobot-plugin-runner] Updated plugin "${pluginName}"`);
   response.writeHead(200, { "Content-Type": "application/json" });
   response.end(JSON.stringify(responseBody));
 
@@ -1019,17 +1043,40 @@ export async function handleRemove(
     await disconnect(pluginName);
   }
 
-  console.log(`[solonbot-plugin-runner] Removing plugin "${pluginName}" from ${pluginDir}`);
+  console.log(`[stavrobot-plugin-runner] Removing plugin "${pluginName}" from ${pluginDir}`);
   fs.rmSync(pluginDir, { recursive: true, force: true });
   removeGitInstalledMarker(pluginName);
+  removePluginPermissions(PLUGINS_DIR, pluginName);
   fs.rmSync(`/cache/${pluginName}`, { recursive: true, force: true });
   removePluginUser(pluginName);
 
   loadBundles();
 
-  console.log(`[solonbot-plugin-runner] Removed plugin "${pluginName}"`);
+  console.log(`[stavrobot-plugin-runner] Removed plugin "${pluginName}"`);
   response.writeHead(200, { "Content-Type": "application/json" });
   response.end(JSON.stringify({ message: `Plugin '${pluginName}' removed successfully.` }));
+}
+
+// Secret and text values are deliberately not type-checked. The MCP plugin's
+// `server` key is a secret field that accepts an object or a JSON string, and
+// legacy text fields have always accepted whatever JSON the caller sent.
+function describeConfigValueProblem(
+  field: ResolvedBundleConfigField,
+  value: unknown,
+): string | null {
+  if (field.type === "boolean") {
+    return typeof value === "boolean" ? null : "must be a boolean";
+  }
+  if (field.type === "number") {
+    return typeof value === "number" && Number.isFinite(value) ? null : "must be a finite number";
+  }
+  if (field.type === "select") {
+    const options = field.options ?? [];
+    return typeof value === "string" && options.includes(value)
+      ? null
+      : `must be one of the allowed options: ${options.join(", ")}`;
+  }
+  return null;
 }
 
 export async function handleConfigure(
@@ -1075,15 +1122,12 @@ export async function handleConfigure(
   let providedPermissions: string[] | undefined;
   if ("permissions" in providedConfig) {
     const rawPermissions = providedConfig["permissions"];
-    if (
-      !Array.isArray(rawPermissions) ||
-      !rawPermissions.every((item) => typeof item === "string")
-    ) {
+    if (!isValidPermissions(rawPermissions)) {
       response.writeHead(400, { "Content-Type": "application/json" });
       response.end(JSON.stringify({ error: "permissions must be an array of strings" }));
       return;
     }
-    providedPermissions = rawPermissions as string[];
+    providedPermissions = rawPermissions;
     delete providedConfig["permissions"];
   }
 
@@ -1103,6 +1147,18 @@ export async function handleConfigure(
       response.end(JSON.stringify({ error: `Unknown config keys: ${unknownKeys.join(", ")}` }));
       return;
     }
+
+    // Validate before anything is written. The rejected value is never echoed
+    // because it may be a secret the user pasted into the chat.
+    for (const [key, value] of Object.entries(providedConfig)) {
+      const resolvedField = resolveConfigField(pluginName, key, manifestConfig[key]);
+      const problem = describeConfigValueProblem(resolvedField, value);
+      if (problem !== null) {
+        response.writeHead(400, { "Content-Type": "application/json" });
+        response.end(JSON.stringify({ error: `Config key "${key}" ${problem}` }));
+        return;
+      }
+    }
   }
 
   let serverChanged = false;
@@ -1120,41 +1176,47 @@ export async function handleConfigure(
 
   const configPath = path.join(bundle.bundleDir, "config.json");
 
-  // Read the existing config so we can merge rather than replace. If the file
-  // doesn't exist or can't be parsed, start from an empty object.
-  const existingConfig = readJsonFile(configPath);
-  const existingConfigObject =
-    typeof existingConfig === "object" && existingConfig !== null
-      ? (existingConfig as Record<string, unknown>)
-      : {};
-
-  const mergedConfig: Record<string, unknown> = { ...existingConfigObject, ...providedConfig };
+  // Permissions go to the runner-owned file and never into config.json, which
+  // the plugin's own user can edit. The file is written before config.json so
+  // that a config write that fails cannot leave the permissions unsaved.
   if (providedPermissions !== undefined) {
-    mergedConfig["permissions"] = providedPermissions;
+    writePluginPermissions(path.dirname(bundle.bundleDir), pluginName, providedPermissions);
   }
 
   const warnings: string[] = [];
-  if (manifestConfig !== undefined) {
-    for (const [key, meta] of Object.entries(manifestConfig)) {
-      if (meta.required && !(key in mergedConfig)) {
-        warnings.push(`Missing required config key: ${key} (${meta.description})`);
+  // The plugin user owns config.json and can make it unwritable to the runner,
+  // for example by replacing it with a FIFO or a hard link. A request that
+  // carries only permissions changes nothing in config.json, so it must not
+  // write the file at all: failing there would otherwise stop the user from
+  // disabling such a plugin, which is exactly when the save has to work. Such
+  // a request reports no missing-key warnings either, since it reads no config
+  // to check them against.
+  if (providedPermissions === undefined || hasNonPermissionsKeys) {
+    // Read the existing config so we can merge rather than replace. If the file
+    // doesn't exist or can't be parsed, start from an empty object.
+    const existingConfigObject = readPluginConfig(configPath) ?? {};
+
+    const mergedConfig: Record<string, unknown> = { ...existingConfigObject, ...providedConfig };
+
+    if (manifestConfig !== undefined) {
+      for (const [key, meta] of Object.entries(manifestConfig)) {
+        if (meta.required && !(key in mergedConfig)) {
+          warnings.push(`Missing required config key: ${key} (${meta.description})`);
+        }
       }
     }
+
+    // Fix ownership of config.json so the plugin user can read it.
+    const { uid, gid } = getPluginUserIds(pluginName);
+    writePluginConfig(configPath, JSON.stringify(mergedConfig, null, 2), { uid, gid });
   }
-
-  removeIfSymlink(configPath);
-  fs.writeFileSync(configPath, JSON.stringify(mergedConfig, null, 2));
-
-  // Fix ownership of config.json so the plugin user can read it.
-  const { uid, gid } = getPluginUserIds(pluginName);
-  fs.chownSync(configPath, uid, gid);
 
   // The next use reconnects with the new spec.
   if (serverChanged) {
     await disconnect(pluginName);
   }
 
-  console.log(`[solonbot-plugin-runner] Configured plugin "${pluginName}"`);
+  console.log(`[stavrobot-plugin-runner] Configured plugin "${pluginName}"`);
   response.writeHead(200, { "Content-Type": "application/json" });
   response.end(JSON.stringify({
     message: `Plugin '${pluginName}' configured successfully. Use show_plugin(name) to see available tools, then run_plugin_tool(plugin, tool, parameters) to run them.`,

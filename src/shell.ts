@@ -132,7 +132,7 @@ export function renderPageShell(options: ShellOptions): string {
     `<body class="sb">\n` +
     `<div class="sb-app">\n` +
     `<nav aria-label="Main" class="sb-sidebar">\n` +
-    `<div class="sb-brand"><div class="sb-logo">${LOGO_SVG}</div>Solonbot</div>\n` +
+    `<div class="sb-brand"><div class="sb-logo">${LOGO_SVG}</div>Stavrobot</div>\n` +
     `${renderDesktopNav(nav.active)}\n` +
     `<div class="sb-sidebar-foot">\n` +
     `<span class="sb-status is-on"><span class="sb-dot sb-dot-on"></span>Online</span>\n` +

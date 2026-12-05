@@ -19,23 +19,49 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+export type PluginConfigFieldType = "secret" | "text" | "boolean" | "number" | "select";
+
 export interface PluginConfigFieldSchema {
   description: string;
   required: boolean;
+  type: PluginConfigFieldType;
+  options?: string[];
+}
+
+function resolveConfigFieldType(rawType: unknown): PluginConfigFieldType {
+  if (rawType === "text" || rawType === "boolean" || rawType === "number" || rawType === "select") {
+    return rawType;
+  }
+  // Defence in depth: the plugin-runner already resolves unknown types to
+  // secret, so anything unexpected here must be treated as secret too.
+  return "secret";
+}
+
+function resolveConfigFieldOptions(rawOptions: unknown): string[] | null {
+  if (
+    Array.isArray(rawOptions) &&
+    rawOptions.length > 0 &&
+    // An empty option would collide with the "not set" placeholder.
+    rawOptions.every((option) => typeof option === "string" && option.length > 0)
+  ) {
+    return rawOptions as string[];
+  }
+  return null;
 }
 
 export interface PluginConfigProxyResponse {
   schema: Record<string, PluginConfigFieldSchema>;
   set: Record<string, boolean>;
+  values: Record<string, unknown>;
 }
 
 export async function handlePluginsListRequest(
   response: http.ServerResponse,
 ): Promise<void> {
-  log.debug("[solonbot] handlePluginsListRequest: proxying GET /bundles");
+  log.debug("[stavrobot] handlePluginsListRequest: proxying GET /bundles");
   const pluginResponse = await internalFetch(`${PLUGIN_RUNNER_BASE_URL}/bundles`);
   const body = await pluginResponse.text();
-  log.debug("[solonbot] handlePluginsListRequest: response status", pluginResponse.status);
+  log.debug("[stavrobot] handlePluginsListRequest: response status", pluginResponse.status);
   response.writeHead(pluginResponse.status, { "Content-Type": "application/json" });
   response.end(body);
 }
@@ -44,18 +70,20 @@ export async function handlePluginDetailRequest(
   response: http.ServerResponse,
   pluginName: string,
 ): Promise<void> {
-  log.debug("[solonbot] handlePluginDetailRequest: proxying GET /bundles/:name for", pluginName);
+  log.debug("[stavrobot] handlePluginDetailRequest: proxying GET /bundles/:name for", pluginName);
   const pluginResponse = await internalFetch(`${PLUGIN_RUNNER_BASE_URL}/bundles/${encodeURIComponent(pluginName)}`);
   const body = await pluginResponse.text();
-  log.debug("[solonbot] handlePluginDetailRequest: response status", pluginResponse.status);
+  log.debug("[stavrobot] handlePluginDetailRequest: response status", pluginResponse.status);
   response.writeHead(pluginResponse.status, { "Content-Type": "application/json" });
   response.end(body);
 }
 
 // The plugin-runner returns config values that may contain secrets. The browser
 // must never receive them: this proxy rewrites the response to report, per key,
-// only whether a value is set, plus the (non-secret) manifest schema. The
-// configure endpoint still accepts values and merges them server-side.
+// only whether a value is set, plus the (non-secret) manifest schema. Fields
+// whose resolved type is not `secret` are explicitly non-sensitive, so their
+// saved values are included for editing in the settings UI. The configure
+// endpoint still accepts values and merges them server-side.
 export async function handlePluginConfigRequest(
   response: http.ServerResponse,
   pluginName: string,
@@ -66,12 +94,12 @@ export async function handlePluginConfigRequest(
     response.end(JSON.stringify({ error: "Server password not configured; cannot proxy config request." }));
     return;
   }
-  log.debug("[solonbot] handlePluginConfigRequest: proxying GET /bundles/:name/config for", pluginName);
+  log.debug("[stavrobot] handlePluginConfigRequest: proxying GET /bundles/:name/config for", pluginName);
   const pluginResponse = await internalFetch(
     `${PLUGIN_RUNNER_BASE_URL}/bundles/${encodeURIComponent(pluginName)}/config`,
   );
   const body = await pluginResponse.text();
-  log.debug("[solonbot] handlePluginConfigRequest: response status", pluginResponse.status);
+  log.debug("[stavrobot] handlePluginConfigRequest: response status", pluginResponse.status);
 
   if (!pluginResponse.ok) {
     response.writeHead(pluginResponse.status, { "Content-Type": "application/json" });
@@ -89,27 +117,45 @@ export async function handlePluginConfigRequest(
   }
 
   const schemaSource = isRecord(parsed) && isRecord(parsed["schema"]) ? parsed["schema"] : {};
-  const values = isRecord(parsed) && isRecord(parsed["values"]) ? parsed["values"] : {};
+  const valuesSource = isRecord(parsed) && isRecord(parsed["values"]) ? parsed["values"] : {};
 
-  // Rebuild the schema from known, non-secret fields only. In particular, drop
-  // the manifest's `default`, which may in principle hold a sensitive value.
+  // Rebuild the schema from known fields only. In particular, drop the
+  // manifest's `default`, which may in principle hold a sensitive value. The
+  // plugin-runner resolves the legacy `secret` flag to a `type` before sending
+  // this, but an unknown or malformed type is downgraded to secret here too.
   const schema: Record<string, PluginConfigFieldSchema> = {};
   for (const [key, entry] of Object.entries(schemaSource)) {
     if (!isRecord(entry)) {
       continue;
     }
-    schema[key] = {
+    let type = resolveConfigFieldType(entry["type"]);
+    const options = type === "select" ? resolveConfigFieldOptions(entry["options"]) : null;
+    // A select without usable options cannot be rendered as a drop-down.
+    if (type === "select" && options === null) {
+      type = "secret";
+    }
+    const field: PluginConfigFieldSchema = {
       description: typeof entry["description"] === "string" ? entry["description"] : "",
       required: entry["required"] === true,
+      type,
     };
+    if (type === "select" && options !== null) {
+      field.options = options;
+    }
+    schema[key] = field;
   }
 
   const set: Record<string, boolean> = {};
+  const values: Record<string, unknown> = {};
   for (const key of Object.keys(schema)) {
-    set[key] = Object.prototype.hasOwnProperty.call(values, key);
+    const isSet = Object.prototype.hasOwnProperty.call(valuesSource, key);
+    set[key] = isSet;
+    if (isSet && schema[key].type !== "secret") {
+      values[key] = valuesSource[key];
+    }
   }
 
-  const result: PluginConfigProxyResponse = { schema, set };
+  const result: PluginConfigProxyResponse = { schema, set, values };
   response.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
   response.end(JSON.stringify(result));
 }
@@ -119,14 +165,14 @@ export async function handlePluginInstallRequest(
   response: http.ServerResponse,
 ): Promise<void> {
   const body = await readRequestBody(request);
-  log.debug("[solonbot] handlePluginInstallRequest: proxying POST /install");
+  log.debug("[stavrobot] handlePluginInstallRequest: proxying POST /install");
   const pluginResponse = await internalFetch(`${PLUGIN_RUNNER_BASE_URL}/install`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body,
   });
   const responseBody = await pluginResponse.text();
-  log.debug("[solonbot] handlePluginInstallRequest: response status", pluginResponse.status);
+  log.debug("[stavrobot] handlePluginInstallRequest: response status", pluginResponse.status);
   response.writeHead(pluginResponse.status, { "Content-Type": "application/json" });
   response.end(responseBody);
 }
@@ -147,14 +193,14 @@ export async function handlePluginAddMcpRequest(
   }
 
   const body = await readRequestBody(request);
-  log.debug("[solonbot] handlePluginAddMcpRequest: proxying POST /add-mcp");
+  log.debug("[stavrobot] handlePluginAddMcpRequest: proxying POST /add-mcp");
   const pluginResponse = await internalFetch(`${PLUGIN_RUNNER_BASE_URL}/add-mcp`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body,
   });
   const responseBody = await pluginResponse.text();
-  log.debug("[solonbot] handlePluginAddMcpRequest: response status", pluginResponse.status);
+  log.debug("[stavrobot] handlePluginAddMcpRequest: response status", pluginResponse.status);
   response.writeHead(pluginResponse.status, { "Content-Type": "application/json" });
   response.end(responseBody);
 }
@@ -164,14 +210,14 @@ export async function handlePluginUpdateRequest(
   response: http.ServerResponse,
 ): Promise<void> {
   const body = await readRequestBody(request);
-  log.debug("[solonbot] handlePluginUpdateRequest: proxying POST /update");
+  log.debug("[stavrobot] handlePluginUpdateRequest: proxying POST /update");
   const pluginResponse = await internalFetch(`${PLUGIN_RUNNER_BASE_URL}/update`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body,
   });
   const responseBody = await pluginResponse.text();
-  log.debug("[solonbot] handlePluginUpdateRequest: response status", pluginResponse.status);
+  log.debug("[stavrobot] handlePluginUpdateRequest: response status", pluginResponse.status);
   response.writeHead(pluginResponse.status, { "Content-Type": "application/json" });
   response.end(responseBody);
 }
@@ -181,14 +227,14 @@ export async function handlePluginRemoveRequest(
   response: http.ServerResponse,
 ): Promise<void> {
   const body = await readRequestBody(request);
-  log.debug("[solonbot] handlePluginRemoveRequest: proxying POST /remove");
+  log.debug("[stavrobot] handlePluginRemoveRequest: proxying POST /remove");
   const pluginResponse = await internalFetch(`${PLUGIN_RUNNER_BASE_URL}/remove`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body,
   });
   const responseBody = await pluginResponse.text();
-  log.debug("[solonbot] handlePluginRemoveRequest: response status", pluginResponse.status);
+  log.debug("[stavrobot] handlePluginRemoveRequest: response status", pluginResponse.status);
   response.writeHead(pluginResponse.status, { "Content-Type": "application/json" });
   response.end(responseBody);
 }
@@ -198,76 +244,34 @@ export async function handlePluginConfigureRequest(
   response: http.ServerResponse,
 ): Promise<void> {
   const body = await readRequestBody(request);
-  log.debug("[solonbot] handlePluginConfigureRequest: proxying POST /configure");
+  log.debug("[stavrobot] handlePluginConfigureRequest: proxying POST /configure");
   const pluginResponse = await internalFetch(`${PLUGIN_RUNNER_BASE_URL}/configure`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body,
   });
   const responseBody = await pluginResponse.text();
-  log.debug("[solonbot] handlePluginConfigureRequest: response status", pluginResponse.status);
+  log.debug("[stavrobot] handlePluginConfigureRequest: response status", pluginResponse.status);
   response.writeHead(pluginResponse.status, { "Content-Type": "application/json" });
   response.end(responseBody);
 }
 
 function buildPluginsContent(): string {
-  return `<div class="sb-page-h" style="align-items: flex-start">
-  <div>
+  return `<div style="display: flex; align-items: flex-start; justify-content: space-between; gap: 16px" data-add-header-row data-add-inert>
+  <div class="sb-desktop-only">
     <h1 class="sb-h1">Plugins</h1>
-    <p>Plugins give Solonbot tools. Install one from a git repository or add an MCP server.</p>
+    <p style="margin: 6px 0 0; color: var(--muted); font-size: 14px">Plugins give Stavrobot tools. Install one from a git repository or add an MCP server.</p>
   </div>
-  <div style="display: flex; flex-direction: column; gap: 16px; width: 560px">
-    <form style="display: flex; flex-direction: column; gap: 8px" data-install-form>
-      <div class="sb-input-row">
-        <label for="install-url" class="sb-sr">Git repository URL</label>
-        <input id="install-url" class="sb-input sb-mono" data-install-url placeholder="https://github.com/example/stavrobot-plugin.git">
-        <button class="sb-btn sb-btn-primary" type="button" data-install-btn>Install</button>
-      </div>
-      <span class="sb-feedback" data-install-feedback role="status"></span>
-    </form>
-    <form style="display: flex; flex-direction: column; gap: 8px" data-add-mcp-form>
-      <div class="sb-input-row">
-        <label for="add-mcp-name" class="sb-sr">Name</label>
-        <input id="add-mcp-name" class="sb-input sb-mono" data-add-mcp-name placeholder="Name (lowercase, digits, hyphens)" pattern="[a-z0-9-]+" title="Lowercase letters, digits, and hyphens only">
-        <label for="add-mcp-description" class="sb-sr">Description</label>
-        <input id="add-mcp-description" class="sb-input" data-add-mcp-description placeholder="Description">
-      </div>
-      <label for="add-mcp-server" class="sb-sr">Server spec JSON</label>
-      <textarea id="add-mcp-server" class="sb-input sb-textarea sb-mono" data-add-mcp-server spellcheck="false" placeholder='{ "command": "npx", "args": ["-y", "@example/mcp-server"] }'></textarea>
-      <div class="sb-input-row" style="justify-content: flex-end">
-        <button class="sb-btn sb-btn-primary" type="button" data-add-mcp-btn>Add MCP server</button>
-      </div>
-      <span class="sb-feedback" data-add-mcp-feedback role="status"></span>
-    </form>
-  </div>
+  <button class="sb-btn sb-btn-primary" type="button" data-open-add-plugin style="margin-left: auto; flex: none"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M5 12h14"></path></svg>Add plugin</button>
+</div>
+<span class="sb-feedback" data-page-feedback role="status"></span>
+
+<div class="sb-add-overlay" data-add-overlay hidden>
+  <div class="sb-scrim" data-add-close></div>
+  <div data-add-dialog></div>
 </div>
 
-<div class="sb-mobile-only" data-mobile-install>
-  <form style="display: flex; flex-direction: column; gap: 8px" data-install-form>
-    <div class="sb-input-row">
-      <label for="install-url-mobile" class="sb-sr">Git repository URL</label>
-      <input id="install-url-mobile" class="sb-input sb-input-lg sb-mono" data-install-url placeholder="Git repository URL">
-      <button class="sb-btn sb-btn-primary sb-btn-lg" type="button" data-install-btn>Install</button>
-    </div>
-    <span class="sb-feedback" data-install-feedback role="status"></span>
-  </form>
-  <form style="display: flex; flex-direction: column; gap: 8px; margin-top: 16px" data-add-mcp-form>
-    <div class="sb-input-row">
-      <label for="add-mcp-name-mobile" class="sb-sr">Name</label>
-      <input id="add-mcp-name-mobile" class="sb-input sb-input-lg sb-mono" data-add-mcp-name placeholder="Name (lowercase, digits, hyphens)" pattern="[a-z0-9-]+" title="Lowercase letters, digits, and hyphens only">
-    </div>
-    <div class="sb-input-row">
-      <label for="add-mcp-description-mobile" class="sb-sr">Description</label>
-      <input id="add-mcp-description-mobile" class="sb-input sb-input-lg" data-add-mcp-description placeholder="Description">
-    </div>
-    <label for="add-mcp-server-mobile" class="sb-sr">Server spec JSON</label>
-    <textarea id="add-mcp-server-mobile" class="sb-input sb-textarea sb-mono" data-add-mcp-server spellcheck="false" placeholder='{ "command": "npx", "args": ["-y", "@example/mcp-server"] }'></textarea>
-    <button class="sb-btn sb-btn-primary sb-btn-lg" type="button" data-add-mcp-btn>Add MCP server</button>
-    <span class="sb-feedback" data-add-mcp-feedback role="status"></span>
-  </form>
-</div>
-
-<div class="sb-plugins-layout">
+<div class="sb-plugins-layout" data-add-inert>
   <section class="sb-card" id="installed-card" style="overflow: hidden" aria-labelledby="installed-heading">
     <div class="sb-card-h"><h2 class="sb-h2" id="installed-heading">Installed</h2><span class="sb-badge sb-badge-solid" data-count-badge>0</span></div>
     <div data-list-body><div class="sb-state"><span class="sb-spinner sb-spinner-lg" style="color: var(--muted)"></span><strong>Loading plugins...</strong></div></div>
@@ -280,7 +284,7 @@ function buildPluginsContent(): string {
   <div class="sb-sheet" role="dialog" aria-modal="true" aria-labelledby="confirm-title-mobile">
     <div class="sb-sheet-grip"></div>
     <strong id="confirm-title-mobile" style="font-size: 17px" data-confirm-title></strong>
-    <p class="sb-muted" style="margin: 0; font-size: 15px">Solonbot loses its tools and its saved settings. You cannot undo this.</p>
+    <p class="sb-muted" style="margin: 0; font-size: 15px">Stavrobot loses its tools and its saved settings. You cannot undo this.</p>
     <span class="sb-feedback" data-confirm-feedback role="alert"></span>
     <button class="sb-btn sb-btn-danger-fill sb-btn-lg sb-btn-block" type="button" data-confirm-delete>Delete plugin</button>
     <button class="sb-btn sb-btn-secondary sb-btn-lg sb-btn-block" type="button" data-confirm-cancel>Cancel</button>
@@ -296,7 +300,7 @@ function buildPluginsContent(): string {
   var INSTALL_URL = "/api/settings/plugins/install";
   var ADD_MCP_URL = "/api/settings/plugins/add-mcp";
 
-  var state = { plugins: [], selectedName: null, mobileShowDetail: false, confirmName: null };
+  var state = { plugins: [], selectedName: null, mobileShowDetail: false, confirmName: null, addKind: "git", addServerKind: "local", addBusy: false };
   var mobileQuery = window.matchMedia("(max-width: 768px)");
   var DETAIL_HISTORY_STATE = { pluginDetail: true };
   // history.back() is asynchronous, so a removal request stays "pending" until
@@ -304,12 +308,18 @@ function buildPluginsContent(): string {
   // reopened in the meantime keep a fresh marker.
   var detailHistoryPending = false;
   var detailHistoryReopened = false;
+  var listScrollY = 0;
+  var addReturnFocus = null;
+  var addRequestId = 0;
 
   var listBody = document.querySelector("[data-list-body]");
   var countBadge = document.querySelector("[data-count-badge]");
   var listCard = document.getElementById("installed-card");
   var detailCard = document.getElementById("plugin-detail");
   var confirmMobile = document.querySelector("[data-confirm-mobile]");
+  var addOverlay = document.querySelector("[data-add-overlay]");
+  var addDialog = document.querySelector("[data-add-dialog]");
+  var addHeaderRow = document.querySelector("[data-add-header-row]");
   var shellHeader = document.querySelector(".sb-page > .sb-m-header");
   var mobileHeading = shellHeader ? shellHeader.querySelector("h1") : null;
   var originalHeading = mobileHeading ? mobileHeading.textContent : "Plugins";
@@ -324,6 +334,7 @@ function buildPluginsContent(): string {
   var UPDATE = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 5.7M20 5v6h-6"></path></svg>';
   var TRASH = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"></path></svg>';
   var BACK = '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 12H5M11 6l-6 6 6 6"></path></svg>';
+  var CLOSE = '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"></path></svg>';
   var SPINNER = '<span class="sb-spinner"></span>';
 
   function esc(value) {
@@ -414,7 +425,7 @@ function buildPluginsContent(): string {
       return;
     }
     if (state.plugins.length === 0) {
-      listBody.innerHTML = '<div class="sb-state"><div class="sb-state-icon"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 2v6M15 2v6M6 8h12v3a6 6 0 0 1-12 0zM12 17v5"></path></svg></div><strong>No plugins installed</strong><p>Paste a git repository URL above to install one.</p></div>';
+      listBody.innerHTML = '<div class="sb-state"><div class="sb-state-icon"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 2v6M15 2v6M6 8h12v3a6 6 0 0 1-12 0zM12 17v5"></path></svg></div><strong>No plugins installed</strong><p>Use Add plugin to install one.</p></div>';
       return;
     }
     var html = "";
@@ -450,10 +461,64 @@ function buildPluginsContent(): string {
     return '<span class="sb-status is-on sb-small"><span class="sb-dot sb-dot-on"></span>Configured</span>';
   }
 
-  function configFieldHtml(key, field, isSet) {
+  function configValueText(value) {
+    return typeof value === "string" ? value : JSON.stringify(value);
+  }
+
+  function configFieldType(field) {
+    var type = field ? field.type : null;
+    if (type === "text" || type === "boolean" || type === "number" || type === "select") {
+      return type;
+    }
+    return "secret";
+  }
+
+  function configFieldHtml(key, field, isSet, value) {
+    var type = configFieldType(field);
     var requiredBadge = field.required ? '<span class="sb-req">Required</span>' : '<span class="sb-opt">(optional)</span>';
     var hint = field.description ? '<span class="sb-hint">' + esc(field.description) + "</span>" : "";
     var label = esc(key) + " " + requiredBadge;
+    var errorId = "cfge-" + esc(key);
+    var invalid = Boolean(field.required) && !isSet;
+    var invalidClass = invalid ? " is-invalid" : "";
+    var invalidAttributes = invalid ? ' aria-invalid="true" aria-describedby="' + errorId + '"' : "";
+    var errorHtml = invalid ? '<span id="' + errorId + '" class="sb-field-error">' + ERROR_SM + "Required. The plugin does not work until this is set.</span>" : "";
+    if (type === "text" || type === "number") {
+      return '<div class="sb-field" data-field="' + esc(key) + '">'
+        + '<label for="cfg-' + esc(key) + '">' + label + "</label>"
+        + '<input id="cfg-' + esc(key) + '" class="sb-input sb-mono' + invalidClass + '" type="' + type + '" data-config-input="' + esc(key) + '"'
+        + (type === "number" ? ' step="any"' : "")
+        + ' value="' + esc(isSet ? configValueText(value) : "") + '"'
+        + invalidAttributes
+        + ' placeholder="' + esc(field.description) + '">'
+        + errorHtml + hint + "</div>";
+    }
+    if (type === "boolean") {
+      return '<div class="sb-field" data-field="' + esc(key) + '">'
+        + '<label class="sb-check"><input class="sb-checkbox" type="checkbox" data-config-input="' + esc(key) + '"'
+        + (isSet && value === true ? " checked" : "")
+        + invalidAttributes + "><span>" + label + "</span></label>"
+        + errorHtml + hint + "</div>";
+    }
+    if (type === "select") {
+      var options = Array.isArray(field.options) ? field.options : [];
+      var currentValue = isSet && typeof value === "string" ? value : "";
+      var optionHtml = "";
+      // An unset or stale value must not silently select the first option.
+      if (options.indexOf(currentValue) === -1) {
+        optionHtml += '<option value="" selected>Not set</option>';
+      }
+      for (var optionIndex = 0; optionIndex < options.length; optionIndex++) {
+        optionHtml += '<option value="' + esc(options[optionIndex]) + '"'
+          + (options[optionIndex] === currentValue ? " selected" : "") + ">"
+          + esc(options[optionIndex]) + "</option>";
+      }
+      return '<div class="sb-field" data-field="' + esc(key) + '">'
+        + '<label for="cfg-' + esc(key) + '">' + label + "</label>"
+        + '<div class="sb-select-wrap"><select id="cfg-' + esc(key) + '" class="sb-input' + invalidClass + '" data-config-input="' + esc(key) + '"'
+        + invalidAttributes + ">" + optionHtml + "</select>" + SELECT_CHEV + "</div>"
+        + errorHtml + hint + "</div>";
+    }
     if (isSet) {
       return '<div class="sb-field" data-field="' + esc(key) + '">'
         + '<span class="sb-field-label">' + label + "</span>"
@@ -463,12 +528,11 @@ function buildPluginsContent(): string {
         + hint + "</div>";
     }
     if (field.required) {
-      var errorId = "cfge-" + esc(key);
       return '<div class="sb-field" data-field="' + esc(key) + '">'
         + '<label for="cfg-' + esc(key) + '">' + label + "</label>"
-        + '<input id="cfg-' + esc(key) + '" class="sb-input sb-mono is-invalid" type="text" data-config-input="' + esc(key) + '" placeholder="Not set: ' + esc(field.description) + '" aria-invalid="true" aria-describedby="' + errorId + '">'
-        + '<span id="' + errorId + '" class="sb-field-error">' + ERROR_SM + "Required. The plugin does not work until this is set.</span>"
-        + "</div>";
+        + '<input id="cfg-' + esc(key) + '" class="sb-input sb-mono is-invalid" type="text" data-config-input="' + esc(key) + '" placeholder="Not set: ' + esc(field.description) + '"'
+        + invalidAttributes + ">"
+        + errorHtml + "</div>";
     }
     return '<div class="sb-field" data-field="' + esc(key) + '">'
       + '<span class="sb-field-label">' + label + "</span>"
@@ -481,16 +545,17 @@ function buildPluginsContent(): string {
   function settingsSectionHtml(plugin) {
     var schema = plugin.schema || {};
     var set = plugin.set || {};
+    var values = plugin.values || {};
     var fields = "";
     for (var key in schema) {
       if (Object.prototype.hasOwnProperty.call(schema, key)) {
-        fields += configFieldHtml(key, schema[key], Boolean(set[key]));
+        fields += configFieldHtml(key, schema[key], Boolean(set[key]), values[key]);
       }
     }
     return '<div class="sb-detail-sec" data-settings-section>'
       + '<div class="sb-sec-h"><h3 class="sb-h3">Settings</h3>' + settingsStatusHtml(plugin) + "</div>"
       + fields
-      + '<div class="sb-controls-row"><button class="sb-btn sb-btn-primary" type="button" data-save-settings disabled>Save settings</button><span class="sb-hint">Saved values are never shown again. Use Replace to change one.</span></div>'
+      + '<div class="sb-controls-row"><button class="sb-btn sb-btn-primary" type="button" data-save-settings disabled>Save settings</button><span class="sb-hint">Secret values are never shown again. Use Replace to change one.</span></div>'
       + "</div>";
   }
 
@@ -538,11 +603,11 @@ function buildPluginsContent(): string {
   }
 
   function dangerZoneHtml(plugin) {
-    return '<div class="sb-danger-zone"><div><strong>Delete this plugin</strong><span>Solonbot loses its tools and its saved settings. You cannot undo this.</span></div>'
+    return '<div class="sb-danger-zone"><div><strong>Delete this plugin</strong><span>Stavrobot loses its tools and its saved settings. You cannot undo this.</span></div>'
       + '<div class="sb-confirm"><button class="sb-btn sb-btn-danger" type="button" data-delete>' + TRASH + "Delete</button>"
       + '<div class="sb-popover sb-confirm-pop" data-confirm-pop role="dialog" aria-modal="true" aria-labelledby="confirm-title-desktop" hidden>'
       + '<strong id="confirm-title-desktop" data-confirm-title></strong>'
-      + "<p>Solonbot loses its tools and its saved settings. You cannot undo this.</p>"
+      + "<p>Stavrobot loses its tools and its saved settings. You cannot undo this.</p>"
       + '<span class="sb-feedback" data-confirm-feedback role="alert"></span>'
       + '<div class="sb-actions"><button class="sb-btn sb-btn-secondary sb-btn-sm" type="button" data-confirm-cancel>Cancel</button><button class="sb-btn sb-btn-danger-fill sb-btn-sm" type="button" data-confirm-delete>Delete</button></div>'
       + "</div></div></div>";
@@ -559,6 +624,9 @@ function buildPluginsContent(): string {
     var updateButton = plugin.editable
       ? ""
       : '<button class="sb-btn sb-btn-secondary" type="button" data-update>' + UPDATE + "Update</button>";
+    var mobileUpdateButton = plugin.editable
+      ? ""
+      : '<button class="sb-btn sb-btn-secondary sb-btn-lg sb-btn-block" type="button" data-update>' + UPDATE + "Update</button>";
     var html = '<div class="sb-card-h sb-detail-h">'
       + '<div class="sb-detail-title"><h2 class="sb-h2" style="font-size: 22px">' + esc(plugin.name) + "</h2>" + badge + "</div>"
       + '<div style="display: flex; align-items: center; gap: 12px"><span class="sb-feedback" data-detail-feedback role="status"></span>' + updateButton + "</div>"
@@ -567,6 +635,13 @@ function buildPluginsContent(): string {
     if (plugin.description) {
       html += '<p style="margin: 0; max-width: 720px">' + esc(plugin.description) + "</p>";
     }
+    // On mobile the header row is hidden, so the action block lives in the body
+    // directly under the description. Editable plugins have no Update button, but
+    // the feedback span still needs a mobile home.
+    html += '<div class="sb-detail-mobile-actions">'
+      + mobileUpdateButton
+      + '<span class="sb-feedback" data-detail-feedback role="status"></span>'
+      + "</div>";
     if (plugin.error) {
       html += '<span class="sb-feedback is-error" role="status" style="margin: 0">' + ERROR + esc(plugin.error) + "</span>";
     }
@@ -598,13 +673,12 @@ function buildPluginsContent(): string {
     var plugin = findPlugin(state.selectedName);
     // The tab bar is rendered after this script, so look it up lazily.
     var tabbar = document.querySelector(".sb-tabbar");
-    var mobileInstall = document.querySelector("[data-mobile-install]");
     if (mobileQuery.matches) {
       var showDetail = state.mobileShowDetail && plugin !== null;
       listCard.hidden = showDetail;
       detailCard.hidden = !showDetail;
-      if (mobileInstall) {
-        mobileInstall.hidden = showDetail;
+      if (addHeaderRow) {
+        addHeaderRow.hidden = showDetail;
       }
       if (showDetail) {
         setMobileHeaderDetail(plugin.name);
@@ -617,8 +691,8 @@ function buildPluginsContent(): string {
     } else {
       listCard.hidden = false;
       detailCard.hidden = plugin === null;
-      if (mobileInstall) {
-        mobileInstall.hidden = false;
+      if (addHeaderRow) {
+        addHeaderRow.hidden = false;
       }
       resetMobileHeader();
       if (tabbar) {
@@ -678,6 +752,9 @@ function buildPluginsContent(): string {
   function selectPlugin(name, focusItem) {
     state.selectedName = name;
     if (mobileQuery.matches) {
+      if (!state.mobileShowDetail) {
+        listScrollY = window.scrollY;
+      }
       state.mobileShowDetail = true;
     }
     renderList();
@@ -689,6 +766,14 @@ function buildPluginsContent(): string {
       } else {
         pushDetailHistory();
       }
+    }
+    // On mobile the detail replaces the list in the same window scroll, so
+    // without this it opens at the list's offset (often clamped to the bottom).
+    // This must run after the history push: the browser saves the scroll
+    // position of the entry being left and restores it on back, so scrolling
+    // first would make back restore the top instead of the list position.
+    if (mobileQuery.matches) {
+      window.scrollTo(0, 0);
     }
     if (focusItem) {
       var item = listBody.querySelector('[data-name="' + name + '"]');
@@ -702,6 +787,7 @@ function buildPluginsContent(): string {
     state.mobileShowDetail = false;
     renderList();
     updateView();
+    window.scrollTo(0, listScrollY);
   }
 
   function isDetailHistoryCurrent() {
@@ -748,6 +834,7 @@ function buildPluginsContent(): string {
     if (config.ok && config.data && typeof config.data === "object") {
       plugin.schema = config.data.schema || {};
       plugin.set = config.data.set || {};
+      plugin.values = config.data.values || {};
     }
     return plugin;
   }
@@ -777,6 +864,7 @@ function buildPluginsContent(): string {
         tools: detail.tools || [],
         schema: config.schema || {},
         set: config.set || {},
+        values: config.values || {},
       });
     }
     state.plugins = loaded;
@@ -787,68 +875,8 @@ function buildPluginsContent(): string {
     }
   }
 
-  function setInstallFeedback(text, kind) {
-    var elements = document.querySelectorAll("[data-install-feedback]");
-    for (var i = 0; i < elements.length; i++) {
-      elements[i].className = "sb-feedback" + (kind === true ? " is-success" : kind === false ? " is-error" : "");
-      if (kind === true) {
-        elements[i].innerHTML = CHECK + esc(text);
-      } else if (kind === false) {
-        elements[i].innerHTML = ERROR + esc(text);
-      } else {
-        elements[i].innerHTML = text ? SPINNER + esc(text) : "";
-      }
-    }
-  }
-
-  function setInstallBusy(busy) {
-    var buttons = document.querySelectorAll("[data-install-btn]");
-    for (var i = 0; i < buttons.length; i++) {
-      buttons[i].disabled = busy;
-      if (busy) {
-        buttons[i].classList.add("is-loading");
-        buttons[i].setAttribute("aria-busy", "true");
-        buttons[i].innerHTML = SPINNER + "Installing...";
-      } else {
-        buttons[i].classList.remove("is-loading");
-        buttons[i].setAttribute("aria-busy", "false");
-        buttons[i].innerHTML = "Install";
-      }
-    }
-  }
-
-  function setAddMcpFeedback(text, kind) {
-    var elements = document.querySelectorAll("[data-add-mcp-feedback]");
-    for (var i = 0; i < elements.length; i++) {
-      elements[i].className = "sb-feedback" + (kind === true ? " is-success" : kind === false ? " is-error" : "");
-      if (kind === true) {
-        elements[i].innerHTML = CHECK + esc(text);
-      } else if (kind === false) {
-        elements[i].innerHTML = ERROR + esc(text);
-      } else {
-        elements[i].innerHTML = text ? SPINNER + esc(text) : "";
-      }
-    }
-  }
-
-  function setAddMcpBusy(busy) {
-    var buttons = document.querySelectorAll("[data-add-mcp-btn]");
-    for (var i = 0; i < buttons.length; i++) {
-      buttons[i].disabled = busy;
-      if (busy) {
-        buttons[i].classList.add("is-loading");
-        buttons[i].setAttribute("aria-busy", "true");
-        buttons[i].innerHTML = SPINNER + "Adding...";
-      } else {
-        buttons[i].classList.remove("is-loading");
-        buttons[i].setAttribute("aria-busy", "false");
-        buttons[i].innerHTML = "Add MCP server";
-      }
-    }
-  }
-
-  function setDetailFeedback(text, kind) {
-    var element = detailCard.querySelector("[data-detail-feedback]");
+  function setAddFeedback(text, kind) {
+    var element = addDialog ? addDialog.querySelector("[data-add-feedback]") : null;
     if (!element) {
       return;
     }
@@ -859,6 +887,38 @@ function buildPluginsContent(): string {
       element.innerHTML = ERROR + esc(text);
     } else {
       element.innerHTML = text ? SPINNER + esc(text) : "";
+    }
+  }
+
+  function setPageFeedback(text, kind) {
+    var element = document.querySelector("[data-page-feedback]");
+    if (!element) {
+      return;
+    }
+    element.className = "sb-feedback" + (kind === true ? " is-success" : kind === false ? " is-error" : "");
+    if (kind === true) {
+      element.innerHTML = CHECK + esc(text);
+    } else if (kind === false) {
+      element.innerHTML = ERROR + esc(text);
+    } else {
+      element.innerHTML = text ? SPINNER + esc(text) : "";
+    }
+  }
+
+  function setDetailFeedback(text, kind) {
+    // The desktop header and the mobile action block each carry a feedback span,
+    // so keep both in sync.
+    var elements = detailCard.querySelectorAll("[data-detail-feedback]");
+    for (var i = 0; i < elements.length; i++) {
+      var element = elements[i];
+      element.className = "sb-feedback" + (kind === true ? " is-success" : kind === false ? " is-error" : "");
+      if (kind === true) {
+        element.innerHTML = CHECK + esc(text);
+      } else if (kind === false) {
+        element.innerHTML = ERROR + esc(text);
+      } else {
+        element.innerHTML = text ? SPINNER + esc(text) : "";
+      }
     }
   }
 
@@ -898,128 +958,425 @@ function buildPluginsContent(): string {
     }
   }
 
-  async function installPlugin(form) {
-    var urlInput = form.querySelector("[data-install-url]");
-    var url = urlInput ? urlInput.value.trim() : "";
-    if (!url) {
-      if (urlInput) {
-        urlInput.focus();
-      }
+  function applyAddDialogLayout() {
+    if (!addDialog || !addOverlay) {
       return;
     }
-    setInstallBusy(true);
-    setInstallFeedback("", null);
-    try {
-      var result = await fetchJson(INSTALL_URL, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ url: url }),
-      });
-      if (!result.ok) {
-        setInstallBusy(false);
-        setInstallFeedback(result.data && result.data.error ? result.data.error : "Installation failed.", false);
+    var sheet = mobileQuery.matches;
+    addDialog.className = "sb-add-dialog " + (sheet ? "sb-sheet is-sheet" : "sb-dialog");
+    addOverlay.className = "sb-add-overlay" + (sheet ? " is-sheet" : "");
+    var grip = addDialog.querySelector("[data-add-grip]");
+    if (grip) {
+      grip.hidden = !sheet;
+    }
+  }
+
+  function renderAddDialog() {
+    if (!addDialog) {
+      return;
+    }
+    addDialog.setAttribute("role", "dialog");
+    addDialog.setAttribute("aria-modal", "true");
+    addDialog.setAttribute("aria-labelledby", "add-plugin-title");
+    addDialog.innerHTML =
+      '<div class="sb-sheet-grip" data-add-grip hidden></div>'
+      + '<div class="sb-add-h"><h2 class="sb-h2" id="add-plugin-title">Add plugin</h2>'
+      + '<button class="sb-btn sb-btn-ghost sb-btn-icon" type="button" data-add-close aria-label="Close">' + CLOSE + '</button></div>'
+      + '<form class="sb-add-form" data-add-form novalidate>'
+      + '<div class="sb-add-body">'
+      + '<div class="sb-seg sb-add-seg" role="group" aria-label="Plugin type" style="display: grid; grid-template-columns: repeat(2, minmax(0, 1fr))">'
+      + '<button type="button" data-add-kind="git" class="is-active" aria-pressed="true" style="justify-content: center">Git repository</button>'
+      + '<button type="button" data-add-kind="mcp" aria-pressed="false" style="justify-content: center">MCP server</button>'
+      + '</div>'
+      + '<div class="sb-field" data-add-panel="git">'
+      + '<label for="add-plugin-url">Repository URL</label>'
+      + '<input id="add-plugin-url" class="sb-input sb-mono" data-add-url placeholder="https://github.com/example/stavrobot-plugin.git" autocomplete="off" spellcheck="false">'
+      + '</div>'
+      + '<div style="display: flex; flex-direction: column; gap: 14px" data-add-panel="mcp" hidden>'
+      + '<div class="sb-field"><label for="add-plugin-name">Name</label><input id="add-plugin-name" class="sb-input sb-mono" data-add-name placeholder="lowercase, digits, hyphens" pattern="[a-z0-9-]+" title="Lowercase letters, digits, and hyphens only" autocomplete="off" spellcheck="false"><span class="sb-hint">Lowercase letters, digits, and hyphens only.</span></div>'
+      + '<div class="sb-field"><label for="add-plugin-description">Description</label><input id="add-plugin-description" class="sb-input" data-add-description placeholder="What this server gives Stavrobot" autocomplete="off"></div>'
+      + '<div class="sb-seg sb-add-seg" role="group" aria-label="MCP server type" style="display: grid; grid-template-columns: repeat(3, minmax(0, 1fr))">'
+      + '<button type="button" data-add-server-kind="local" class="is-active" aria-pressed="true" style="justify-content: center">Local (command)</button>'
+      + '<button type="button" data-add-server-kind="remote" aria-pressed="false" style="justify-content: center">Remote (URL)</button>'
+      + '<button type="button" data-add-server-kind="json" aria-pressed="false" style="justify-content: center">JSON</button>'
+      + '</div>'
+      + '<div class="sb-add-subpanel" data-add-panel="local">'
+      + '<div class="sb-field"><label for="add-plugin-command">Command</label><input id="add-plugin-command" class="sb-input sb-mono" data-add-command placeholder="npx" autocomplete="off" spellcheck="false"></div>'
+      + '<div class="sb-field"><label for="add-plugin-args">Arguments</label><textarea id="add-plugin-args" class="sb-input sb-textarea sb-mono" data-add-args spellcheck="false" placeholder="-y&#10;@example/mcp-server"></textarea><span class="sb-hint">One argument per line.</span></div>'
+      + '<div class="sb-field"><label for="add-plugin-env">Environment variables <span class="sb-opt">(optional)</span></label><textarea id="add-plugin-env" class="sb-input sb-textarea sb-mono" data-add-env spellcheck="false" placeholder="API_KEY=..."></textarea><span class="sb-hint">One KEY=value per line. Saved as configuration and never shown again.</span></div>'
+      + '</div>'
+      + '<div class="sb-add-subpanel" data-add-panel="remote" hidden>'
+      + '<div class="sb-field"><label for="add-plugin-remote-url">URL</label><input id="add-plugin-remote-url" class="sb-input sb-mono" data-add-remote-url placeholder="https://example.com/mcp" autocomplete="off" spellcheck="false"></div>'
+      + '<div class="sb-field"><label for="add-plugin-headers">Headers <span class="sb-opt">(optional)</span></label><textarea id="add-plugin-headers" class="sb-input sb-textarea sb-mono" data-add-headers spellcheck="false" placeholder="Authorization: Bearer ..."></textarea><span class="sb-hint">One Name: value per line. The server must support streamable HTTP. OAuth-only or SSE-only servers can use <span class="sb-mono">npx mcp-remote &lt;url&gt;</span> as a local command instead.</span></div>'
+      + '</div>'
+      + '<div class="sb-field" data-add-panel="json" hidden>'
+      + '<label for="add-plugin-server">Server spec JSON</label>'
+      + '<textarea id="add-plugin-server" class="sb-input sb-textarea sb-mono" data-add-server spellcheck="false" placeholder="{ &quot;command&quot;: &quot;npx&quot;, &quot;args&quot;: [&quot;-y&quot;, &quot;@example/mcp-server&quot;] }"></textarea>'
+      + '</div>'
+      + '</div>'
+      + '</div>'
+      + '<div class="sb-add-foot"><span class="sb-feedback" data-add-feedback role="status" style="min-height: 0"></span>'
+      + '<div class="sb-add-actions">'
+      + '<button class="sb-btn sb-btn-secondary" type="button" data-add-close>Cancel</button>'
+      + '<button class="sb-btn sb-btn-primary" type="submit" data-add-submit>Install</button>'
+      + '</div></div>'
+      + '</form>';
+    applyAddDialogLayout();
+    setAddKind(state.addKind);
+    setAddServerKind(state.addServerKind);
+  }
+
+  function updateAddSubmit() {
+    if (!addDialog) {
+      return;
+    }
+    var button = addDialog.querySelector("[data-add-submit]");
+    if (button) {
+      if (state.addBusy) {
+        button.innerHTML = SPINNER + (state.addKind === "git" ? "Installing..." : "Adding...");
+        button.classList.add("is-loading");
+      } else {
+        button.innerHTML = state.addKind === "git" ? "Install" : "Add MCP server";
+        button.classList.remove("is-loading");
+      }
+      button.disabled = state.addBusy;
+      button.setAttribute("aria-busy", state.addBusy ? "true" : "false");
+    }
+    var closers = addDialog.querySelectorAll("[data-add-close]");
+    for (var i = 0; i < closers.length; i++) {
+      closers[i].disabled = state.addBusy;
+    }
+  }
+
+  function setAddKind(kind) {
+    if (!addDialog) {
+      return;
+    }
+    state.addKind = kind;
+    var buttons = addDialog.querySelectorAll("[data-add-kind]");
+    for (var i = 0; i < buttons.length; i++) {
+      var active = buttons[i].getAttribute("data-add-kind") === kind;
+      if (active) {
+        buttons[i].classList.add("is-active");
+      } else {
+        buttons[i].classList.remove("is-active");
+      }
+      buttons[i].setAttribute("aria-pressed", active ? "true" : "false");
+    }
+    var gitPanel = addDialog.querySelector('[data-add-panel="git"]');
+    var mcpPanel = addDialog.querySelector('[data-add-panel="mcp"]');
+    if (gitPanel) {
+      gitPanel.hidden = kind !== "git";
+    }
+    if (mcpPanel) {
+      mcpPanel.hidden = kind !== "mcp";
+    }
+    updateAddSubmit();
+    setAddFeedback("", null);
+  }
+
+  function setAddServerKind(kind) {
+    if (!addDialog) {
+      return;
+    }
+    state.addServerKind = kind;
+    var buttons = addDialog.querySelectorAll("[data-add-server-kind]");
+    for (var i = 0; i < buttons.length; i++) {
+      var active = buttons[i].getAttribute("data-add-server-kind") === kind;
+      if (active) {
+        buttons[i].classList.add("is-active");
+      } else {
+        buttons[i].classList.remove("is-active");
+      }
+      buttons[i].setAttribute("aria-pressed", active ? "true" : "false");
+    }
+    var kinds = ["local", "remote", "json"];
+    for (var j = 0; j < kinds.length; j++) {
+      var panel = addDialog.querySelector('[data-add-panel="' + kinds[j] + '"]');
+      if (panel) {
+        panel.hidden = kinds[j] !== kind;
+      }
+    }
+    setAddFeedback("", null);
+  }
+
+  function setAddBackgroundInert(isInert) {
+    var elements = document.querySelectorAll("[data-add-inert], .sb-sidebar, .sb-page > .sb-m-header, .sb-tabbar");
+    for (var i = 0; i < elements.length; i++) {
+      if (isInert) {
+        elements[i].setAttribute("inert", "");
+      } else {
+        elements[i].removeAttribute("inert");
+      }
+    }
+  }
+
+  function openAddDialog() {
+    if (!addDialog || !addOverlay) {
+      return;
+    }
+    addReturnFocus = document.activeElement;
+    applyAddDialogLayout();
+    setAddFeedback("", null);
+    setPageFeedback("", null);
+    addOverlay.hidden = false;
+    setAddBackgroundInert(true);
+    var field = state.addKind === "git"
+      ? addDialog.querySelector("[data-add-url]")
+      : addDialog.querySelector("[data-add-name]");
+    if (field) {
+      field.focus();
+    }
+  }
+
+  function closeAddDialog() {
+    if (!addOverlay || state.addBusy) {
+      return;
+    }
+    addOverlay.hidden = true;
+    setAddBackgroundInert(false);
+    if (addReturnFocus && addReturnFocus.focus) {
+      addReturnFocus.focus();
+    }
+    addReturnFocus = null;
+  }
+
+  function resetAddDialog() {
+    if (!addDialog) {
+      return;
+    }
+    var fields = addDialog.querySelectorAll("[data-add-url], [data-add-name], [data-add-description], [data-add-command], [data-add-args], [data-add-env], [data-add-remote-url], [data-add-headers], [data-add-server]");
+    for (var i = 0; i < fields.length; i++) {
+      fields[i].value = "";
+    }
+    state.addBusy = false;
+    setAddKind("git");
+    setAddServerKind("local");
+  }
+
+  function splitNonBlankLines(text) {
+    var lines = text.split("\\n");
+    var values = [];
+    for (var i = 0; i < lines.length; i++) {
+      var line = lines[i].trim();
+      if (line !== "") {
+        values.push(line);
+      }
+    }
+    return values;
+  }
+
+  // Error messages name the line and never include the value: environment
+  // variables and headers routinely hold secrets.
+  function parseKeyedLines(text, label, separator) {
+    var lines = text.split("\\n");
+    // A null prototype keeps a literal "__proto__" key as data instead of
+    // letting the assignment change the object's prototype and drop the key.
+    var result = Object.create(null);
+    for (var i = 0; i < lines.length; i++) {
+      var line = lines[i].trim();
+      if (line === "") {
+        continue;
+      }
+      var index = line.indexOf(separator);
+      if (index === -1) {
+        return { error: "Line " + (i + 1) + " in " + label + " has no '" + separator + "'." };
+      }
+      var key = line.slice(0, index).trim();
+      var value = line.slice(index + 1).trim();
+      if (key === "") {
+        return { error: "Line " + (i + 1) + " in " + label + " has an empty name." };
+      }
+      result[key] = value;
+    }
+    return { value: result };
+  }
+
+  function buildMcpServerSpec() {
+    if (state.addServerKind === "json") {
+      var jsonInput = addDialog.querySelector("[data-add-server]");
+      var jsonText = jsonInput ? jsonInput.value.trim() : "";
+      if (!jsonText) {
+        return { error: "Enter the server spec as JSON.", input: jsonInput };
+      }
+      try {
+        return { server: JSON.parse(jsonText) };
+      } catch (error) {
+        return { error: "The server spec is not valid JSON.", input: jsonInput };
+      }
+    }
+    if (state.addServerKind === "local") {
+      var commandInput = addDialog.querySelector("[data-add-command]");
+      var command = commandInput ? commandInput.value.trim() : "";
+      if (!command) {
+        return { error: "Enter the command to run.", input: commandInput };
+      }
+      var server = { command: command };
+      var argsInput = addDialog.querySelector("[data-add-args]");
+      var args = argsInput ? splitNonBlankLines(argsInput.value) : [];
+      if (args.length > 0) {
+        server.args = args;
+      }
+      var envInput = addDialog.querySelector("[data-add-env]");
+      var env = envInput ? parseKeyedLines(envInput.value, "environment variables", "=") : { value: {} };
+      if (env.error) {
+        return { error: env.error, input: envInput };
+      }
+      if (Object.keys(env.value).length > 0) {
+        server.env = env.value;
+      }
+      return { server: server };
+    }
+    var urlInput = addDialog.querySelector("[data-add-remote-url]");
+    var url = urlInput ? urlInput.value.trim() : "";
+    if (!url) {
+      return { error: "Enter the server URL.", input: urlInput };
+    }
+    var remoteServer = { url: url };
+    var headersInput = addDialog.querySelector("[data-add-headers]");
+    var headers = headersInput ? parseKeyedLines(headersInput.value, "headers", ":") : { value: {} };
+    if (headers.error) {
+      return { error: headers.error, input: headersInput };
+    }
+    if (Object.keys(headers.value).length > 0) {
+      remoteServer.headers = headers.value;
+    }
+    return { server: remoteServer };
+  }
+
+  async function submitAddPlugin() {
+    if (state.addBusy || !addDialog) {
+      return;
+    }
+    var kind = state.addKind;
+    var requestBody;
+    var addedName = null;
+    if (kind === "git") {
+      var urlInput = addDialog.querySelector("[data-add-url]");
+      var url = urlInput ? urlInput.value.trim() : "";
+      if (!url) {
+        setAddFeedback("Enter a git repository URL.", false);
+        if (urlInput) {
+          urlInput.focus();
+        }
         return;
       }
-      var inputs = document.querySelectorAll("[data-install-url]");
-      for (var i = 0; i < inputs.length; i++) {
-        inputs[i].value = "";
+      requestBody = { url: url };
+    } else {
+      var nameInput = addDialog.querySelector("[data-add-name]");
+      var descriptionInput = addDialog.querySelector("[data-add-description]");
+      var name = nameInput ? nameInput.value.trim() : "";
+      var description = descriptionInput ? descriptionInput.value.trim() : "";
+      if (!name) {
+        setAddFeedback("Enter a name.", false);
+        if (nameInput) {
+          nameInput.focus();
+        }
+        return;
       }
-      await loadAll();
-      var name = result.data && result.data.name ? result.data.name : null;
-      if (name) {
-        selectPlugin(name);
+      if (!/^[a-z0-9-]+$/.test(name)) {
+        setAddFeedback("The name can only use lowercase letters, digits, and hyphens.", false);
+        if (nameInput) {
+          nameInput.focus();
+        }
+        return;
+      }
+      if (!description) {
+        setAddFeedback("Enter a description.", false);
+        if (descriptionInput) {
+          descriptionInput.focus();
+        }
+        return;
+      }
+      var spec = buildMcpServerSpec();
+      if (spec.error) {
+        setAddFeedback(spec.error, false);
+        if (spec.input) {
+          spec.input.focus();
+        }
+        return;
+      }
+      addedName = name;
+      requestBody = { name: name, description: description, server: spec.server };
+    }
+    var requestId = addRequestId + 1;
+    addRequestId = requestId;
+    state.addBusy = true;
+    updateAddSubmit();
+    setAddFeedback("", null);
+    try {
+      var result = await fetchJson(kind === "git" ? INSTALL_URL : ADD_MCP_URL, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(requestBody),
+      });
+      if (!result.ok) {
+        var failure = result.data && result.data.error
+          ? result.data.error
+          : kind === "git"
+            ? "Installation failed."
+            : "Could not add the MCP server.";
+        setAddFeedback(failure, false);
+        return;
+      }
+      if (kind === "git" && result.data && result.data.name) {
+        addedName = result.data.name;
+      }
+      var warnings = result.data && Array.isArray(result.data.warnings) ? result.data.warnings : [];
+      var message = kind === "git"
+        ? addedName
+          ? 'Installed "' + addedName + '".'
+          : "Installed."
+        : result.data && result.data.message
+          ? result.data.message
+          : 'Added "' + addedName + '".';
+      setPageFeedback(warnings.length > 0 ? message + " " + warnings.join(" ") : message, warnings.length === 0);
+      var reloadError = null;
+      try {
+        await loadAll();
+      } catch (error) {
+        reloadError = error;
+      }
+      if (requestId !== addRequestId) {
+        return;
+      }
+      state.addBusy = false;
+      closeAddDialog();
+      resetAddDialog();
+      if (reloadError !== null) {
+        renderList();
+        renderDetail();
+        updateView();
+        var reloadMessage = reloadError && reloadError.message ? reloadError.message : String(reloadError);
+        setPageFeedback("Added, but could not reload the plugin list: " + reloadMessage, false);
+        return;
+      }
+      if (addedName) {
+        selectPlugin(addedName);
       } else {
         renderList();
         renderDetail();
         updateView();
       }
-      var message = name ? 'Installed "' + name + '".' : "Installed.";
-      var plugin = name ? findPlugin(name) : null;
-      if (plugin) {
-        var count = (plugin.tools || []).length;
-        message += count === 0 ? " It has no tools." : " It has " + count + " tool" + (count === 1 ? "." : "s.");
+      if (kind === "git") {
+        var plugin = addedName ? findPlugin(addedName) : null;
+        if (plugin) {
+          var count = (plugin.tools || []).length;
+          message += count === 0 ? " It has no tools." : " It has " + count + " tool" + (count === 1 ? "." : "s.");
+          setPageFeedback(warnings.length > 0 ? message + " " + warnings.join(" ") : message, warnings.length === 0);
+        }
       }
-      setInstallFeedback(message, true);
     } catch (error) {
-      setInstallFeedback("Could not reach the server.", false);
-    } finally {
-      setInstallBusy(false);
-    }
-  }
-
-  async function addMcpPlugin(form) {
-    var nameInput = form.querySelector("[data-add-mcp-name]");
-    var descriptionInput = form.querySelector("[data-add-mcp-description]");
-    var serverInput = form.querySelector("[data-add-mcp-server]");
-    var name = nameInput ? nameInput.value.trim() : "";
-    var description = descriptionInput ? descriptionInput.value.trim() : "";
-    var serverText = serverInput ? serverInput.value.trim() : "";
-    if (!name) {
-      if (nameInput) {
-        nameInput.focus();
-      }
-      return;
-    }
-    if (!/^[a-z0-9-]+$/.test(name)) {
-      setAddMcpFeedback("The name can only use lowercase letters, digits, and hyphens.", false);
-      if (nameInput) {
-        nameInput.focus();
-      }
-      return;
-    }
-    if (!description) {
-      setAddMcpFeedback("Enter a description.", false);
-      if (descriptionInput) {
-        descriptionInput.focus();
-      }
-      return;
-    }
-    if (!serverText) {
-      setAddMcpFeedback("Enter the server spec as JSON.", false);
-      if (serverInput) {
-        serverInput.focus();
-      }
-      return;
-    }
-    var server;
-    try {
-      server = JSON.parse(serverText);
-    } catch (error) {
-      setAddMcpFeedback("The server spec is not valid JSON.", false);
-      if (serverInput) {
-        serverInput.focus();
-      }
-      return;
-    }
-    setAddMcpBusy(true);
-    setAddMcpFeedback("", null);
-    try {
-      var result = await fetchJson(ADD_MCP_URL, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ name: name, description: description, server: server }),
-      });
-      if (!result.ok) {
-        setAddMcpFeedback(result.data && result.data.error ? result.data.error : "Could not add the MCP server.", false);
-        return;
-      }
-      var fields = document.querySelectorAll("[data-add-mcp-name], [data-add-mcp-description], [data-add-mcp-server]");
-      for (var i = 0; i < fields.length; i++) {
-        fields[i].value = "";
-      }
-      await loadAll();
-      selectPlugin(name);
-      var message = result.data && result.data.message ? result.data.message : 'Added "' + name + '".';
-      var warnings = result.data && Array.isArray(result.data.warnings) ? result.data.warnings : [];
-      if (warnings.length > 0) {
-        setAddMcpFeedback(message + " " + warnings.join(" "), false);
+      if (addOverlay && !addOverlay.hidden) {
+        setAddFeedback("Could not reach the server.", false);
       } else {
-        setAddMcpFeedback(message, true);
+        setPageFeedback("Could not reach the server.", false);
       }
-    } catch (error) {
-      setAddMcpFeedback("Could not reach the server.", false);
     } finally {
-      setAddMcpBusy(false);
+      if (requestId === addRequestId) {
+        state.addBusy = false;
+        updateAddSubmit();
+      }
     }
   }
 
@@ -1097,13 +1454,35 @@ function buildPluginsContent(): string {
     var config = {};
     var hasEdited = false;
     for (var i = 0; i < inputs.length; i++) {
-      if (inputs[i]._edited === true) {
-        config[inputs[i].getAttribute("data-config-input")] = inputs[i].value;
-        hasEdited = true;
+      if (inputs[i]._edited !== true) {
+        continue;
       }
+      var configKey = inputs[i].getAttribute("data-config-input");
+      var field = plugin.schema ? plugin.schema[configKey] : null;
+      var type = configFieldType(field);
+      if (type === "boolean") {
+        config[configKey] = inputs[i].checked;
+      } else if (type === "number") {
+        // An empty number input is not a number; send null so the plugin-runner
+        // rejects it with the same 400 it uses for any other wrong type.
+        config[configKey] = inputs[i].value.trim() === "" ? null : Number(inputs[i].value);
+      } else if (type === "select") {
+        if (inputs[i].value === "") {
+          continue;
+        }
+        config[configKey] = inputs[i].value;
+      } else {
+        config[configKey] = inputs[i].value;
+      }
+      hasEdited = true;
     }
     if (!hasEdited) {
       return;
+    }
+    var saveButtons = detailCard.querySelectorAll("[data-save-settings]");
+    setButtonBusy(saveButtons, "Saving...");
+    for (var j = 0; j < inputs.length; j++) {
+      inputs[j].disabled = true;
     }
     setDetailFeedback("Saving...", null);
     try {
@@ -1113,9 +1492,13 @@ function buildPluginsContent(): string {
         body: JSON.stringify({ name: plugin.name, config: config }),
       });
       if (result.ok) {
+        plugin.values = plugin.values || {};
         for (var key in config) {
           if (Object.prototype.hasOwnProperty.call(config, key)) {
             plugin.set[key] = true;
+            if (plugin.schema && plugin.schema[key] && configFieldType(plugin.schema[key]) !== "secret") {
+              plugin.values[key] = config[key];
+            }
           }
         }
         renderList();
@@ -1127,6 +1510,13 @@ function buildPluginsContent(): string {
       }
     } catch (error) {
       setDetailFeedback("Could not reach the server.", false);
+    } finally {
+      // On success the detail view has been re-rendered, so these nodes are
+      // detached and restoring them is harmless.
+      restoreButtons(saveButtons);
+      for (var k = 0; k < inputs.length; k++) {
+        inputs[k].disabled = false;
+      }
     }
   }
 
@@ -1334,18 +1724,20 @@ function buildPluginsContent(): string {
       closeConfirm();
       return;
     }
-    if (target.closest("[data-install-btn]")) {
-      var form = target.closest("[data-install-form]");
-      if (form) {
-        installPlugin(form);
-      }
+    if (target.closest("[data-open-add-plugin]")) {
+      openAddDialog();
       return;
     }
-    if (target.closest("[data-add-mcp-btn]")) {
-      var mcpForm = target.closest("[data-add-mcp-form]");
-      if (mcpForm) {
-        addMcpPlugin(mcpForm);
-      }
+    if (target.closest("[data-add-close]")) {
+      closeAddDialog();
+      return;
+    }
+    if (target.closest("[data-add-kind]")) {
+      setAddKind(target.closest("[data-add-kind]").getAttribute("data-add-kind"));
+      return;
+    }
+    if (target.closest("[data-add-server-kind]")) {
+      setAddServerKind(target.closest("[data-add-server-kind]").getAttribute("data-add-server-kind"));
       return;
     }
     if (target.closest("[data-retry]")) {
@@ -1396,6 +1788,11 @@ function buildPluginsContent(): string {
       updatePermCount();
       return;
     }
+    if (target.matches("[data-config-input]")) {
+      target._edited = true;
+      updateSettingsDirty();
+      return;
+    }
     if (target.matches("[data-tool]")) {
       updatePermCount();
     }
@@ -1421,21 +1818,18 @@ function buildPluginsContent(): string {
       closeConfirm();
       return;
     }
-    if (event.key === "Enter" && event.target && event.target.matches && event.target.matches("[data-install-url]")) {
-      event.preventDefault();
-      var form = event.target.closest("[data-install-form]");
-      if (form) {
-        installPlugin(form);
-      }
+    if (event.key === "Escape" && addOverlay && !addOverlay.hidden) {
+      closeAddDialog();
       return;
     }
-    if (event.key === "Enter" && event.target && event.target.matches && event.target.matches("[data-add-mcp-name], [data-add-mcp-description]")) {
-      event.preventDefault();
-      var mcpForm = event.target.closest("[data-add-mcp-form]");
-      if (mcpForm) {
-        addMcpPlugin(mcpForm);
-      }
+  });
+
+  document.addEventListener("submit", function (event) {
+    if (!event.target || !event.target.matches || !event.target.matches("[data-add-form]")) {
+      return;
     }
+    event.preventDefault();
+    submitAddPlugin();
   });
 
   listCard.addEventListener("keydown", function (event) {
@@ -1468,6 +1862,9 @@ function buildPluginsContent(): string {
       clearDetailHistory();
       renderList();
       updateView();
+      if (addOverlay && !addOverlay.hidden) {
+        applyAddDialogLayout();
+      }
     });
   }
 
@@ -1488,6 +1885,7 @@ function buildPluginsContent(): string {
   });
 
   async function init() {
+    renderAddDialog();
     try {
       await loadAll();
       renderList();

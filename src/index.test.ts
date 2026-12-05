@@ -1,8 +1,10 @@
 import http from "http";
+import net from "net";
 import { Readable } from "stream";
 import { describe, it, expect, vi } from "vitest";
-import { handlePageQueryRequest, handlePageMutationRequest, checkBasicAuth, readRequestBody, handleChatRequest, isPublicRoute } from "./index.js";
+import { createAppServer, handlePageQueryRequest, handlePageMutationRequest, checkBasicAuth, readRequestBody, handleChatRequest, isPublicRoute } from "./index.js";
 import type { Pool, QueryResult } from "pg";
+import type { Config } from "./config.js";
 import { log } from "./log.js";
 import { enqueueMessage } from "./queue.js";
 import { saveAttachment } from "./uploads.js";
@@ -341,6 +343,26 @@ describe("isPublicRoute — page mutations", () => {
   it("treats the Telegram webhook route as non-public now that polling is used", () => {
     expect(isPublicRoute("POST", "/telegram/webhook")).toBe(false);
   });
+
+  it("makes the OpenAI-compatible routes public because they use their own bearer token", () => {
+    expect(isPublicRoute("GET", "/v1/models")).toBe(true);
+    expect(isPublicRoute("POST", "/v1/chat/completions")).toBe(true);
+  });
+
+  it("does not make other methods or paths under /v1 public", () => {
+    expect(isPublicRoute("POST", "/v1/models")).toBe(false);
+    expect(isPublicRoute("GET", "/v1/chat/completions")).toBe(false);
+  });
+
+  it("makes only the two POST bot routes public, because they verify the peer themselves", () => {
+    expect(isPublicRoute("POST", "/bot/message")).toBe(true);
+    expect(isPublicRoute("POST", "/bot/verify")).toBe(true);
+    expect(isPublicRoute("GET", "/bot/message")).toBe(false);
+    expect(isPublicRoute("GET", "/bot/verify")).toBe(false);
+    expect(isPublicRoute("PUT", "/bot/verify")).toBe(false);
+    expect(isPublicRoute("POST", "/bot")).toBe(false);
+    expect(isPublicRoute("POST", "/bot/message/extra")).toBe(false);
+  });
 });
 
 describe("checkBasicAuth", () => {
@@ -663,7 +685,7 @@ describe("handleChatRequest async acknowledgement", () => {
       deferred.reject(error);
 
       await vi.waitFor(() => {
-        expect(logErrorSpy).toHaveBeenCalledWith("[solonbot] Error processing asynchronous chat request:", error);
+        expect(logErrorSpy).toHaveBeenCalledWith("[stavrobot] Error processing asynchronous chat request:", error);
       });
 
       expect(response.statusCode).toBe(202);
@@ -672,6 +694,78 @@ describe("handleChatRequest async acknowledgement", () => {
       expect(endSpy).toHaveBeenCalledOnce();
     } finally {
       logErrorSpy.mockRestore();
+    }
+  });
+});
+
+// Sends a raw request over a socket so the test controls the exact request line and
+// headers the server parses, which http.request would not allow for malformed ones.
+function sendRawRequest(server: http.Server, rawRequest: string): Promise<string> {
+  const address = server.address();
+  if (address === null || typeof address === "string") {
+    throw new Error("Server is not listening on a TCP port.");
+  }
+  return new Promise((resolve, reject) => {
+    const socket = net.connect(address.port, "127.0.0.1", () => {
+      socket.write(rawRequest);
+    });
+    let response = "";
+    socket.on("data", (chunk: Buffer) => {
+      response += chunk.toString();
+    });
+    socket.on("end", () => resolve(response));
+    socket.on("error", reject);
+  });
+}
+
+describe("createAppServer request URL parsing", () => {
+  it("ignores a malformed Host header, rejects a malformed request target, and keeps serving", async () => {
+    // A password is set so the requests below reach the authentication check, which
+    // runs after the URL is parsed.
+    const server = createAppServer({ password: "secret" } as unknown as Config, {} as Pool);
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as net.AddressInfo).port;
+
+    try {
+      // The Host header must not take part in parsing the request target. This request
+      // used to throw in the request handler, outside every try/catch, and terminate the
+      // process. It must now be handled as the ordinary unauthenticated request it is.
+      const malformedHostResponse = await sendRawRequest(
+        server,
+        "GET / HTTP/1.1\r\nHost: bad host\r\nConnection: close\r\n\r\n",
+      );
+      expect(malformedHostResponse.startsWith("HTTP/1.1 401 Unauthorized\r\n")).toBe(true);
+
+      // An absolute-form target that is not a valid URL must be rejected, not thrown.
+      const malformedTargetResponse = await sendRawRequest(
+        server,
+        "GET http://[::1/x HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n",
+      );
+      expect(malformedTargetResponse.startsWith("HTTP/1.1 400 Bad Request\r\n")).toBe(true);
+      expect(malformedTargetResponse).toContain(JSON.stringify({ error: "Malformed request target" }));
+
+      // An authenticated request proves the server still serves after both malformed requests.
+      const followUp = await new Promise<http.IncomingMessage>((resolve, reject) => {
+        const authorization = `Basic ${Buffer.from("user:secret").toString("base64")}`;
+        const request = http.request(
+          { port, host: "127.0.0.1", path: "/no-such-route", headers: { authorization } },
+          resolve,
+        );
+        request.on("error", reject);
+        request.end();
+      });
+      const body = await new Promise<string>((resolve) => {
+        let text = "";
+        followUp.on("data", (chunk: Buffer) => {
+          text += chunk.toString();
+        });
+        followUp.on("end", () => resolve(text));
+      });
+
+      expect(followUp.statusCode).toBe(404);
+      expect(body).toBe(JSON.stringify({ error: "Not found" }));
+    } finally {
+      server.close();
     }
   });
 });

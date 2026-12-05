@@ -3,8 +3,9 @@ import pg from "pg";
 import { Type, type Model, type Api, type TextContent, type ImageContent, type AssistantMessage, type ToolCall } from "@earendil-works/pi-ai";
 import { getBuiltinModel } from "@earendil-works/pi-ai/providers/all";
 import { streamSimple } from "@earendil-works/pi-ai/compat";
-import { Agent, type AgentTool, type AgentToolResult, type AgentMessage, type ThinkingLevel } from "@earendil-works/pi-agent-core";
+import { Agent, type AgentTool, type AgentToolResult, type AgentMessage, type StreamFn, type ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { Config } from "../config.js";
+import { CHANNEL_BEHAVIOUR, CHANNEL_NAMES, getChannel } from "../channels.js";
 import type { FileAttachment } from "../uploads.js";
 import { getApiKey, AuthError } from "../auth.js";
 import { executeSql, loadMessages, saveMessage, saveCompaction, loadLatestCompaction, loadAllMemories, upsertMemory, deleteMemory, upsertScratchpad, deleteScratchpad, readScratchpad, createCronEntry, updateCronEntry, deleteCronEntry, listCronEntries, loadAllScratchpadTitles, getMainAgentId, isOwnerIdentity, loadAgent, type Memory, type Agent as AgentRow } from "../database.js";
@@ -23,7 +24,7 @@ import { encodeToToon } from "../toon.js";
 import { log } from "../log.js";
 import { AbortError, TurnProgressPersistedError } from "../errors.js";
 import { toolError, toolSuccess } from "../tool-result.js";
-import { createSendSignalMessageTool, createSendTelegramMessageTool, createSendWhatsappMessageTool, createSendEmailTool } from "../send-tools.js";
+import { createSendSignalMessageTool, createSendTelegramMessageTool, createSendWhatsappMessageTool, createSendEmailTool, createSendBotMessageTool } from "../send-tools.js";
 import { currentAgentId, setCurrentAgentId } from "../agent-context.js";
 export { currentAgentId } from "../agent-context.js";
 import { shouldForwardSubagentFinalText } from "../subagent-report.js";
@@ -31,7 +32,6 @@ import {
   buildPromptSuffix,
   AUTO_SEARCH_MIN_LENGTH,
   AUTO_SEARCH_LIMIT,
-  AUTO_SEARCH_SOURCES,
   buildAutoSearchBlock,
   pendingAutoSearchBlocks,
   estimateTokens,
@@ -54,7 +54,7 @@ import {
 } from "./plugins.js";
 export { TEMP_ATTACHMENTS_DIR } from "../temp-dir.js";
 export { AbortError, TurnProgressPersistedError } from "../errors.js";
-export { createSendSignalMessageTool, createSendTelegramMessageTool, createSendWhatsappMessageTool, createSendEmailTool } from "../send-tools.js";
+export { createSendSignalMessageTool, createSendTelegramMessageTool, createSendWhatsappMessageTool, createSendEmailTool, createSendBotMessageTool } from "../send-tools.js";
 
 // Re-export everything from the extracted modules so external importers that
 // import from "./agent.js" continue to work without changes.
@@ -63,7 +63,6 @@ export {
   AUTO_SEARCH_MIN_LENGTH,
   AUTO_SEARCH_LIMIT,
   AUTO_SEARCH_SNIPPET_LENGTH,
-  AUTO_SEARCH_SOURCES,
   buildAutoSearchBlock,
   pendingAutoSearchBlocks,
   CHARS_PER_TOKEN,
@@ -103,12 +102,10 @@ let compactionInProgress = false;
 // turns corrupting agent.state. Set on entry, cleared in a finally block.
 let handlePromptInProgress = false;
 
-// Inbound chat sources whose subagents are nudged when they end a turn without
-// a send tool call but left text that the queue would forward to the main
-// agent. Other sources (agent, email, cli, cron, etc.) are not nudged.
-const CHAT_TRIGGER_SOURCES = ["signal", "telegram", "whatsapp"];
-
-const SEND_TOOL_NAMES = ["send_signal_message", "send_telegram_message", "send_whatsapp_message", "send_email"];
+// A call to any of these tools stops the nudge. Only the tool name is checked,
+// not the recipient, so a send to someone else on another channel also counts.
+// The names come from the channel table.
+const SEND_TOOL_NAMES: ReadonlySet<string> = new Set(CHANNEL_NAMES.map((channelName) => CHANNEL_BEHAVIOUR[channelName].sendToolName));
 
 const NO_SEND_NUDGE_TEXT = "[System notice] You finished your turn without sending anything to the person or group who messaged you. They do not see your final response; only the main agent does. If any part of it was meant for them, send it now with the send tool for this channel. If you chose not to reply, do not send anything. Then give your final response for the main agent again, or exactly NOTHING_TO_REPORT if you have nothing for it.";
 
@@ -117,6 +114,12 @@ const NO_SEND_NUDGE_TEXT = "[System notice] You finished your turn without sendi
 // an ID rather than a boolean so that a compaction for agent A does not trigger
 // a reload when the next message is for agent B.
 let compactionCompletedForAgent: number | null = null;
+
+// Timestamp of the last model request per agent ID, used to report the gap
+// between requests in the usage log. Kept outside the Agent instance so it
+// survives the agent being recreated and so each subagent is measured on its
+// own. The queue's single-threaded turns make this safe without locking.
+const lastModelRequestTimestamps = new Map<number, number>();
 
 export function createExecuteSqlTool(pool: pg.Pool): AgentTool {
   return {
@@ -208,7 +211,7 @@ export function createManageKnowledgeTool(pool: pg.Pool, getCurrentAgentId: () =
             return toolError(`Error: memory ${raw.id} not found.`);
           }
           const message = raw.id === undefined ? `Memory ${memoryResult.id} created.` : `Memory ${memoryResult.id} updated.`;
-          log.info(`[solonbot] ${message}`);
+          log.info(`[stavrobot] ${message}`);
           return toolSuccess(message);
         }
 
@@ -224,7 +227,7 @@ export function createManageKnowledgeTool(pool: pg.Pool, getCurrentAgentId: () =
             return toolError(`Error: scratchpad entry ${raw.id} not found.`);
           }
           const message = raw.id === undefined ? `Scratchpad entry ${scratchpadResult.id} created.` : `Scratchpad entry ${scratchpadResult.id} updated.`;
-          log.info(`[solonbot] ${message}`);
+          log.info(`[stavrobot] ${message}`);
           return toolSuccess(message);
         }
 
@@ -246,7 +249,7 @@ export function createManageKnowledgeTool(pool: pg.Pool, getCurrentAgentId: () =
             return toolError(`Error: memory ${raw.id} not found.`);
           }
           const message = `Memory ${raw.id} deleted.`;
-          log.info(`[solonbot] ${message}`);
+          log.info(`[stavrobot] ${message}`);
           return toolSuccess(message);
         }
 
@@ -256,7 +259,7 @@ export function createManageKnowledgeTool(pool: pg.Pool, getCurrentAgentId: () =
             return toolError(`Error: scratchpad entry ${raw.id} not found.`);
           }
           const message = `Scratchpad entry ${raw.id} deleted.`;
-          log.info(`[solonbot] ${message}`);
+          log.info(`[stavrobot] ${message}`);
           return toolSuccess(message);
         }
 
@@ -277,7 +280,7 @@ export function createManageKnowledgeTool(pool: pg.Pool, getCurrentAgentId: () =
           return toolError(`Error: scratchpad entry ${raw.id} not found.`);
         }
 
-        log.info(`[solonbot] Scratchpad entry ${entry.id} read.`);
+        log.info(`[stavrobot] Scratchpad entry ${entry.id} read.`);
         const message = `Title: ${entry.title}\n\n${entry.body}`;
         return toolSuccess(message);
       }
@@ -372,7 +375,7 @@ export function createManageCronTool(pool: pg.Pool, getCurrentAgentId: () => num
         const entry = await createCronEntry(pool, ownerAgentId, cronExpression, fireAt, raw.note.trim());
         await reloadScheduler(pool);
         const message = `Cron entry ${entry.id} created.`;
-        log.info(`[solonbot] ${message}`);
+        log.info(`[stavrobot] ${message}`);
         return toolSuccess(message);
       }
 
@@ -410,7 +413,7 @@ export function createManageCronTool(pool: pg.Pool, getCurrentAgentId: () => num
         }
         await reloadScheduler(pool);
         const message = `Cron entry ${raw.id} updated.`;
-        log.info(`[solonbot] ${message}`);
+        log.info(`[stavrobot] ${message}`);
         return toolSuccess(message);
       }
 
@@ -424,7 +427,7 @@ export function createManageCronTool(pool: pg.Pool, getCurrentAgentId: () => num
         }
         await reloadScheduler(pool);
         const message = `Cron entry ${raw.id} deleted.`;
-        log.info(`[solonbot] ${message}`);
+        log.info(`[stavrobot] ${message}`);
         return toolSuccess(message);
       }
 
@@ -448,11 +451,11 @@ function wrapToolWithLogging(tool: AgentTool): AgentTool {
     ...tool,
     execute: async (toolCallId, params, signal, onUpdate) => {
       const compactParams = truncate(JSON.stringify(params), 200);
-      log.info(`[solonbot] tool: ${tool.name}(${compactParams})`);
+      log.info(`[stavrobot] tool: ${tool.name}(${compactParams})`);
       const result = await originalExecute(toolCallId, params, signal, onUpdate);
       const textBlock = result.content.find((block): block is { type: "text"; text: string } => block.type === "text");
       const compactResult = truncate(textBlock !== undefined ? textBlock.text : "(no text content)", 200);
-      log.info(`[solonbot] tool: ${tool.name} -> ${compactResult}`);
+      log.info(`[stavrobot] tool: ${tool.name} -> ${compactResult}`);
       return result;
     },
   };
@@ -490,7 +493,7 @@ export async function createAgent(config: Config, pool: pg.Pool): Promise<Agent>
         maxTokens: DEFAULT_MAX_TOKENS,
       };
   if (knownModel === undefined && config.baseUrl === undefined) {
-    log.warn(`[solonbot] Model "${config.model}" not found in provider "${config.provider}" model registry, using fallback (contextWindow=${DEFAULT_CONTEXT_WINDOW}, maxTokens=${DEFAULT_MAX_TOKENS}).`);
+    log.warn(`[stavrobot] Model "${config.model}" not found in provider "${config.provider}" model registry, using fallback (contextWindow=${DEFAULT_CONTEXT_WINDOW}, maxTokens=${DEFAULT_MAX_TOKENS}).`);
   }
   const tools = [createExecuteSqlTool(pool), createManageKnowledgeTool(pool, () => currentAgentId), createManageCronTool(pool, () => currentAgentId), createRunPythonTool(), createManagePagesTool(pool), createManageUploadsTool(), createSearchTool(pool, () => currentAgentId, config.embeddings), createManageFilesTool(), createManageInterlocutorsTool(pool), createManageAgentsTool(pool), createSendAgentMessageTool(pool, () => currentAgentId)];
   tools.push(
@@ -514,6 +517,9 @@ export async function createAgent(config: Config, pool: pg.Pool): Promise<Agent>
   if (config.email !== undefined && config.email.smtpHost !== undefined) {
     tools.push(createSendEmailTool(pool, config));
   }
+  // Registered unconditionally: it needs no channel configuration of its own,
+  // and it reports an unusable set-up (an http publicHostname) as a tool error.
+  tools.push(createSendBotMessageTool(pool, config));
 
   const effectiveBasePrompt = (config.customPrompt !== undefined
     ? `${config.baseSystemPrompt}\n\n${config.customPrompt}`
@@ -529,7 +535,14 @@ export async function createAgent(config: Config, pool: pg.Pool): Promise<Agent>
   const compactionThreshold = Math.floor(effectiveContext * COMPACTION_THRESHOLD_FRACTION);
   const keepBudget = Math.floor(compactionThreshold * COMPACTION_KEEP_FRACTION);
 
-  log.info(`[solonbot] Context budget: effectiveContext=${effectiveContext / 1000}k, truncationBudget=${tokenBudget / 1000}k, compactionThreshold=${compactionThreshold / 1000}k, keepBudget=${keepBudget / 1000}k`);
+  log.info(`[stavrobot] Context budget: effectiveContext=${effectiveContext / 1000}k, truncationBudget=${tokenBudget / 1000}k, compactionThreshold=${compactionThreshold / 1000}k, keepBudget=${keepBudget / 1000}k`);
+
+  // Agent has no cacheRetention option, so the stream function is wrapped to
+  // pass it on every request. pi-ai maps "long" to a 1h cache for Anthropic and
+  // Bedrock and 24h for OpenAI, so this is not Anthropic-only.
+  const cacheRetention = config.cacheRetention ?? "short";
+  const streamFn: StreamFn = (requestModel, context, options) =>
+    streamSimple(requestModel, context, { ...options, cacheRetention });
 
   // Declare agent as Agent | undefined so the transformContext closure can
   // safely guard against the (theoretical) case where it fires before the
@@ -546,7 +559,7 @@ export async function createAgent(config: Config, pool: pg.Pool): Promise<Agent>
       tools: tools.map(wrapToolWithLogging),
       messages: [],
     },
-    streamFn: streamSimple,
+    streamFn,
     getApiKey: () => getApiKey(config),
     transformContext: async (messages) => {
       const truncated = truncateContext(messages, tokenBudget);
@@ -609,7 +622,7 @@ function appendKnowledgeToSystemPrompt(systemPrompt: string, memories: Memory[],
     for (const entry of scratchpadTitles) {
       scratchpadLines.push(`[Scratchpad ${entry.id}] ${entry.title}`);
     }
-    log.debug(`[solonbot] Injecting ${scratchpadTitles.length} scratchpad title(s) into system prompt`);
+    log.debug(`[stavrobot] Injecting ${scratchpadTitles.length} scratchpad title(s) into system prompt`);
     result = `${result}\n\n${scratchpadLines.join("\n")}`;
   }
 
@@ -623,7 +636,7 @@ function buildMainAgentSystemPrompt(config: Config, allPlugins: PluginEntry[] | 
 
   const visiblePlugins = allPlugins !== undefined && allPlugins.length > 0 ? allPlugins : undefined;
   const pluginListSection = visiblePlugins !== undefined ? formatPluginListSection(visiblePlugins) : undefined;
-  log.debug(`[solonbot] fetchPluginList: injecting ${visiblePlugins?.length ?? 0} plugin(s) into system prompt`);
+  log.debug(`[stavrobot] fetchPluginList: injecting ${visiblePlugins?.length ?? 0} plugin(s) into system prompt`);
 
   const promptWithPlugins = pluginListSection !== undefined
     ? `${effectiveBasePrompt}\n\n${pluginListSection}`
@@ -660,7 +673,7 @@ async function buildSubagentSystemPrompt(config: Config, subagentRow: AgentRow |
       const pluginNames = pluginsToShow.map((plugin) => plugin.name);
       const toolDetails = await fetchPluginDetails(pluginNames, accessMap);
       pluginListSection = formatPluginListSection(pluginsToShow, toolDetails);
-      log.debug(`[solonbot] fetchPluginList: injecting ${pluginsToShow.length} plugin(s) into subagent system prompt`);
+      log.debug(`[stavrobot] fetchPluginList: injecting ${pluginsToShow.length} plugin(s) into subagent system prompt`);
     }
   }
 
@@ -711,13 +724,13 @@ export function triggerCompactionIfNeeded(agent: Agent, pool: pg.Pool, agentId: 
   // and never touches agent.state.messages directly.
   const currentMessages = agent.state.messages.slice();
 
-  log.debug(`[solonbot] [debug] Compaction triggered: ${currentMessages.length} messages, ~${Math.round(estimateTokens(currentMessages))} estimated tokens`);
+  log.debug(`[stavrobot] [debug] Compaction triggered: ${currentMessages.length} messages, ~${Math.round(estimateTokens(currentMessages))} estimated tokens`);
 
   return (async () => {
     try {
       const cutIndexOrNull = selectCompactionCutIndex(currentMessages, compactionThreshold);
       if (cutIndexOrNull === null) {
-        log.warn("[solonbot] Compaction skipped: no safe cut point found (no user messages or all messages fit within the keep budget).");
+        log.warn("[stavrobot] Compaction skipped: no safe cut point found (no user messages or all messages fit within the keep budget).");
         return;
       }
       const cutIndex = cutIndexOrNull;
@@ -728,13 +741,13 @@ export function triggerCompactionIfNeeded(agent: Agent, pool: pg.Pool, agentId: 
       const messagesToCompact = truncateContext(currentMessages.slice(0, cutIndex), compactionThreshold);
       const messagesToKeep = currentMessages.slice(cutIndex);
 
-      log.debug(`[solonbot] [debug] Cut point: index=${cutIndex}, compacting=${messagesToCompact.length}, keeping=${messagesToKeep.length}`);
-      log.debug(`[solonbot] [debug] Last compacted message: role=${messagesToCompact[messagesToCompact.length - 1].role}`);
-      log.debug(`[solonbot] [debug] First kept message: role=${messagesToKeep[0].role}`);
+      log.debug(`[stavrobot] [debug] Cut point: index=${cutIndex}, compacting=${messagesToCompact.length}, keeping=${messagesToKeep.length}`);
+      log.debug(`[stavrobot] [debug] Last compacted message: role=${messagesToCompact[messagesToCompact.length - 1].role}`);
+      log.debug(`[stavrobot] [debug] First kept message: role=${messagesToKeep[0].role}`);
 
       const serializedMessages = serializeMessagesForSummary(messagesToCompact);
 
-      log.debug(`[solonbot] [debug] Serialized input for summarizer (${serializedMessages.length} chars): ${serializedMessages.split("\n")[0]}`);
+      log.debug(`[stavrobot] [debug] Serialized input for summarizer (${serializedMessages.length} chars): ${serializedMessages.split("\n")[0]}`);
 
       // Capture the maximum message id in the DB before summarization starts.
       // Summarization can take several seconds, during which new messages may
@@ -764,18 +777,18 @@ export function triggerCompactionIfNeeded(agent: Agent, pool: pg.Pool, agentId: 
         [agentId, previousBoundary, snapshotMaxId],
       );
       if (cutoffResult.rows.length === 0) {
-        log.warn("[solonbot] Compaction skipped: no cutoff message found for computed boundary.");
+        log.warn("[stavrobot] Compaction skipped: no cutoff message found for computed boundary.");
         return;
       }
       const upToMessageId = cutoffResult.rows[0].id as number;
 
-      log.debug(`[solonbot] [debug] Boundary: previousBoundary=${previousBoundary}, keepCount=${keepCount}, upToMessageId=${upToMessageId}`);
+      log.debug(`[stavrobot] [debug] Boundary: previousBoundary=${previousBoundary}, keepCount=${keepCount}, upToMessageId=${upToMessageId}`);
 
       await saveCompaction(pool, summaryText, upToMessageId, agentId);
-      log.info(`[solonbot] Background compaction complete: compacted ${messagesToCompact.length} messages, kept ${messagesToKeep.length}.`);
+      log.info(`[stavrobot] Background compaction complete: compacted ${messagesToCompact.length} messages, kept ${messagesToKeep.length}.`);
       compactionCompletedForAgent = agentId;
     } catch (error) {
-      log.error("[solonbot] Background compaction failed:", error instanceof Error ? error.message : String(error));
+      log.error("[stavrobot] Background compaction failed:", error instanceof Error ? error.message : String(error));
     } finally {
       compactionInProgress = false;
     }
@@ -854,8 +867,8 @@ async function runHandlePrompt(
   // conversation.
   if (compactionCompletedForAgent === agentId) {
     compactionCompletedForAgent = null;
-    log.debug(`[solonbot] Cleared compaction-completed flag for agent ${agentId}.`);
-    log.debug(`[solonbot] [debug] Reloaded ${conversationMessages.length} messages`);
+    log.debug(`[stavrobot] Cleared compaction-completed flag for agent ${agentId}.`);
+    log.debug(`[stavrobot] [debug] Reloaded ${conversationMessages.length} messages`);
   }
 
   const allPlugins = await fetchPluginList();
@@ -882,7 +895,7 @@ async function runHandlePrompt(
     { role: "system", content: systemPrompt, timestamp: Date.now() },
     ...conversationMessages,
   ];
-  log.debug(`[solonbot] Loaded ${conversationMessages.length} messages for agent ${agentId}.`);
+  log.debug(`[stavrobot] Loaded ${conversationMessages.length} messages for agent ${agentId}.`);
 
   let saveChain: Promise<unknown> = Promise.resolve();
 
@@ -909,7 +922,7 @@ async function runHandlePrompt(
   if (
     isMainAgent &&
     source !== undefined &&
-    AUTO_SEARCH_SOURCES.includes(source) &&
+    getChannel(source)?.autoSearch === true &&
     resolvedMessage !== undefined &&
     resolvedMessage.length >= AUTO_SEARCH_MIN_LENGTH
   ) {
@@ -917,7 +930,7 @@ async function runHandlePrompt(
     try {
       const searchResults = await runSearch(pool, resolvedMessage, AUTO_SEARCH_LIMIT, getMainAgentId(), config.embeddings);
       const searchDuration = Date.now() - searchStart;
-      log.debug(`[solonbot] auto-search completed in ${searchDuration}ms (${searchResults.tableResults.length} table results, ${searchResults.messages.length} messages)`);
+      log.debug(`[stavrobot] auto-search completed in ${searchDuration}ms (${searchResults.tableResults.length} table results, ${searchResults.messages.length} messages)`);
 
       autoSearchEmbedding = searchResults.queryEmbedding;
 
@@ -926,7 +939,7 @@ async function runHandlePrompt(
         pendingAutoSearchBlocks.set(agent, buildAutoSearchBlock(searchResults, resolvedMessage));
       }
     } catch (error) {
-      log.warn("[solonbot] auto-search failed, continuing without results:", error instanceof Error ? error.message : String(error));
+      log.warn("[stavrobot] auto-search failed, continuing without results:", error instanceof Error ? error.message : String(error));
     }
   }
 
@@ -993,7 +1006,7 @@ async function runHandlePrompt(
           "INSERT INTO message_embeddings (message_id, embedding) VALUES ($1, $2) ON CONFLICT DO NOTHING",
           [savedUserMessageId, vectorLiteral],
         );
-        log.debug(`[solonbot] auto-search embedding stored for message ${savedUserMessageId}`);
+        log.debug(`[stavrobot] auto-search embedding stored for message ${savedUserMessageId}`);
       }
     }
 
@@ -1016,12 +1029,23 @@ async function runHandlePrompt(
         const message = event.message;
         if (message.role === "assistant") {
           const assistantMessage = message as unknown as AssistantMessage;
-          if (assistantMessage.content.some((block) => block.type === "toolCall" && SEND_TOOL_NAMES.includes(block.name))) {
+          if (assistantMessage.content.some((block) => block.type === "toolCall" && SEND_TOOL_NAMES.has(block.name))) {
             sendToolCallObserved = true;
           }
           if (assistantMessage.stopReason === "error" || assistantMessage.stopReason === "aborted") {
             return;
           }
+          // Logged only after the error check because the agent loop also emits
+          // synthetic error messages that were never sent to the provider. Their
+          // timestamp is not a request start, so recording it would corrupt the
+          // gap that the next line reports.
+          const usage = assistantMessage.usage;
+          const previousRequestTimestamp = lastModelRequestTimestamps.get(agentId);
+          const sincePreviousRequest = previousRequestTimestamp === undefined
+            ? "none"
+            : `${((assistantMessage.timestamp - previousRequestTimestamp) / 1000).toFixed(1)}s`;
+          log.info(`[stavrobot] Model usage: agent=${agentId} input=${usage.input} output=${usage.output} cacheRead=${usage.cacheRead} cacheWrite=${usage.cacheWrite} sincePreviousRequest=${sincePreviousRequest}`);
+          lastModelRequestTimestamps.set(agentId, assistantMessage.timestamp);
         }
         if (
           message.role === "user" ||
@@ -1062,12 +1086,12 @@ async function runHandlePrompt(
       if (
         !isMainAgent &&
         source !== undefined &&
-        CHAT_TRIGGER_SOURCES.includes(source) &&
+        getChannel(source)?.nudgesSilentSubagent === true &&
         !sendToolCallObserved &&
         !agent.state.errorMessage &&
         shouldForwardSubagentFinalText(extractFinalAssistantText(agent.state.messages))
       ) {
-        log.info(`[solonbot] Subagent ${agentId} ended a chat-triggered turn without a send tool call but left a report; nudging it to send any reply.`);
+        log.info(`[stavrobot] Subagent ${agentId} ended a chat-triggered turn without a send tool call but left a report; nudging it to send any reply.`);
         await agent.prompt(NO_SEND_NUDGE_TEXT);
       }
     } finally {
@@ -1097,7 +1121,7 @@ async function runHandlePrompt(
       });
       agent.state.messages = cleanedMessages;
       if (wasAborted) {
-        log.info("[solonbot] Agent aborted.");
+        log.info("[stavrobot] Agent aborted.");
         const cancellationMessage = {
           role: "user" as const,
           content: [{ type: "text" as const, text: "[The user cancelled the previous request with /stop.]" }],
@@ -1107,7 +1131,7 @@ async function runHandlePrompt(
         await saveMessage(pool, cancellationMessage, agentId);
         throw new AbortError();
       }
-      log.error("[solonbot] Agent error:", errorJson);
+      log.error("[stavrobot] Agent error:", errorJson);
       // Throw a plain Error here. The outer catch wraps it in
       // TurnProgressPersistedError when progress was already persisted, so a
       // retry would not replay tool side effects.

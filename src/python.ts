@@ -27,8 +27,10 @@ export function createRunPythonTool(): AgentTool {
       "Execute a Python script. The code runs via uv and can use any pip package by " +
       "specifying dependencies. Returns stdout and stderr from the script. " +
       "Input files can be passed via the `files` parameter as absolute paths under " +
-      `/tmp/stavrobot-temp/. They will be available to the script at /tmp/input/<filename>. ` +
-      "Output files should be written by the script to /tmp/output/. They will be returned and saved locally (25 MB total limit). " +
+      `/tmp/stavrobot-temp/. They will be available to the script at input/<filename> ` +
+      "(relative to the script's working directory). Output files should be written by " +
+      "the script to output/ (relative to the script's working directory). They will be " +
+      "returned and saved locally (25 MB total limit). " +
       "Scripts are killed after 30 seconds.",
     parameters: Type.Object({
       code: Type.String({ description: "The Python code to execute." }),
@@ -39,7 +41,7 @@ export function createRunPythonTool(): AgentTool {
       ),
       files: Type.Optional(
         Type.Array(Type.String(), {
-          description: `Absolute paths to files under /tmp/stavrobot-temp/ to pass as input. Each file will be available to the script at /tmp/input/<filename>.`,
+          description: `Absolute paths to files under /tmp/stavrobot-temp/ to pass as input. Each file will be available to the script at input/<filename>, relative to the script's working directory.`,
         }),
       ),
     }),
@@ -60,7 +62,7 @@ export function createRunPythonTool(): AgentTool {
         const resolvedPath = path.resolve(filePath);
         if (!resolvedPath.startsWith(resolvedTempDir + path.sep) && resolvedPath !== resolvedTempDir) {
           const errorMessage = `Error: file path is outside the allowed directory (${TEMP_ATTACHMENTS_DIR}): ${filePath}`;
-          log.warn(`[solonbot] run_python path validation failed: ${filePath}`);
+          log.warn(`[stavrobot] run_python path validation failed: ${filePath}`);
           return toolError(errorMessage);
         }
         const data = await fs.readFile(resolvedPath);
@@ -79,7 +81,7 @@ export function createRunPythonTool(): AgentTool {
         if (!response.ok) {
           const errorText = await response.text();
           output = `python-runner returned HTTP ${response.status}: ${errorText}`;
-          log.error(`[solonbot] run_python HTTP error: ${response.status}`);
+          log.error(`[stavrobot] run_python HTTP error: ${response.status}`);
         } else {
           const json: unknown = await response.json();
           if (
@@ -111,7 +113,7 @@ export function createRunPythonTool(): AgentTool {
                   const buffer = Buffer.from(data, "base64");
                   await fs.writeFile(outPath, buffer);
                   savedPaths.push(outPath);
-                  log.debug(`[solonbot] run_python saved output file: ${outPath} (${buffer.length} bytes)`);
+                  log.debug(`[stavrobot] run_python saved output file: ${outPath} (${buffer.length} bytes)`);
                 }
               }
               if (savedPaths.length > 0) {
@@ -126,12 +128,12 @@ export function createRunPythonTool(): AgentTool {
             }
           } else {
             output = "python-runner returned unexpected response format";
-            log.error("[solonbot] run_python unexpected response format:", json);
+            log.error("[stavrobot] run_python unexpected response format:", json);
           }
         }
       } catch (error) {
         output = `python-runner request failed: ${error instanceof Error ? error.message : String(error)}`;
-        log.error(`[solonbot] run_python fetch error: ${output}`);
+        log.error(`[stavrobot] run_python fetch error: ${output}`);
       }
 
       return toolSuccess(output);

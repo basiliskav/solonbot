@@ -8,7 +8,7 @@ export const SHARED_STYLES = `/* ---------- Self-hosted fonts (IBM Plex, latin s
 @font-face{font-family:'IBM Plex Mono';font-style:normal;font-weight:500;font-display:swap;src:url(/assets/fonts/ibm-plex-mono-latin-500-normal.woff2) format('woff2');unicode-range:U+0000-00FF,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02DA,U+02DC,U+0304,U+0308,U+0329,U+2000-206F,U+20AC,U+2122,U+2191,U+2193,U+2212,U+2215,U+FEFF,U+FFFD}
 /* Reset the document so the shell can own the full viewport. */
 html,body{margin:0;padding:0}
-/* Solonbot admin: sb.css (round 2)
+/* Stavrobot admin: sb.css (round 2)
    Light is the default. Dark applies when the OS asks for it.
    .sb-light / .sb-dark force a theme (only for mockups and tests).
    In the app, put class="sb" on <body>. */
@@ -371,9 +371,30 @@ html,body{margin:0;padding:0}
 .sb-detail-b{padding:24px;display:flex;flex-direction:column;gap:32px}
 .sb-detail-sec{display:flex;flex-direction:column;gap:14px}
 .sb-detail-title{display:flex;align-items:center;gap:10px}
+.sb-detail-mobile-actions{display:none}
 .sb-sec-h{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
 .sb-controls-row{display:flex;align-items:center;gap:14px;flex-wrap:wrap}
 .sb-checklist.is-readonly .sb-checkbox,.sb-checklist.is-readonly .sb-checklist-h{display:none}
+
+/* ---------- Add plugin dialog ---------- */
+.sb-add-overlay{position:fixed;inset:0;z-index:40;display:flex;align-items:center;justify-content:center;padding:24px}
+.sb-add-overlay.is-sheet{align-items:flex-end;padding:0}
+.sb-add-overlay .sb-scrim{z-index:0}
+.sb-add-dialog{position:relative;width:100%;max-width:560px;max-height:calc(100vh - 48px)}
+.sb-add-dialog.is-sheet{max-width:none;max-height:85vh;border-radius:16px 16px 0 0}
+.sb-add-dialog.is-sheet .sb-add-h{padding:4px 0}
+.sb-add-dialog.is-sheet .sb-add-body{padding:4px 0 16px}
+.sb-add-dialog.is-sheet .sb-add-foot{padding:12px 0 0}
+.sb-add-h{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:14px 20px;border-bottom:1px solid var(--border)}
+.sb-add-h .sb-h2{margin:0;line-height:1.3}
+.sb-add-form{display:flex;flex-direction:column;flex:1;min-height:0}
+.sb-add-body{display:flex;flex-direction:column;gap:16px;padding:20px 24px;overflow-y:auto;min-height:0}
+.sb-add-foot{display:flex;flex-direction:column;align-items:stretch;gap:10px;padding:14px 20px;border-top:1px solid var(--border)}
+.sb-add-actions{display:flex;justify-content:flex-end;gap:10px}
+.sb-add-subpanel{display:flex;flex-direction:column;gap:14px}
+@media (max-width:768px){
+.sb-add-seg button{font-size:12px;padding:0 4px}
+}
 
 /* ---------- Confirm (popover / bottom sheet) ---------- */
 .sb-confirm{position:relative}
@@ -399,7 +420,9 @@ html,body{margin:0;padding:0}
 .sb-dialog{background:var(--surface);border:1px solid var(--border);border-radius:12px;box-shadow:var(--shadow);display:flex;flex-direction:column;overflow:hidden}
 
 /* ---------- Chat ---------- */
-.sb-chat{display:flex;flex-direction:column;min-height:0}
+.sb-chat{display:flex;flex-direction:column;min-height:0;position:relative}
+/* Shown while a file is dragged over the card; the dashed frame is the drop target. */
+.sb-chat.is-dragging::after{content:"Drop files to attach";position:absolute;inset:0;z-index:1;display:flex;align-items:center;justify-content:center;border:2px dashed var(--accent);border-radius:12px;background:color-mix(in srgb,var(--surface) 88%,transparent);font-size:15px;font-weight:500;color:var(--text);pointer-events:none}
 .sb-chat-log{flex:1;min-height:0;overflow-y:auto;padding:20px;display:flex;flex-direction:column;gap:18px}
 .sb-msg{display:flex;flex-direction:column;gap:4px;max-width:78%}
 .sb-msg-meta{font-size:12px;color:var(--muted);display:flex;gap:8px;align-items:baseline}
@@ -417,7 +440,17 @@ html,body{margin:0;padding:0}
 @keyframes sb-blink{0%,80%,100%{opacity:.25}40%{opacity:1}}
 .sb-composer{display:flex;align-items:flex-end;gap:8px;padding:12px 16px;border-top:1px solid var(--border)}
 .sb-composer textarea{min-height:44px;max-height:160px;height:44px;padding:11px 12px;resize:none;overflow-y:auto;line-height:1.45}
-.sb-composer-hint{font-size:12px;color:var(--faint);padding:0 16px 10px}
+.sb-composer-hint{font-size:12px;color:var(--faint);padding:0 16px 10px;display:flex;flex-wrap:wrap;align-items:center;gap:4px 12px}
+.sb-composer-hint .sb-feedback{font-size:12px;font-weight:400}
+/* Pending attachments sit between the log and the composer; sent messages reuse the row for their filename chips. */
+.sb-chat-files{display:flex;flex-wrap:wrap;gap:6px;padding:12px 16px 0}
+/* In a message the row is capped to the message width, otherwise a long filename would push the chips out of the chat log. */
+.sb-msg .sb-chat-files{max-width:100%;padding:6px 0 0;justify-content:flex-end}
+.sb-chat-file{max-width:100%;height:26px;padding:0 4px 0 8px;gap:6px;color:var(--text)}
+.sb-chat-file-name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.sb-chat-file-remove{display:inline-flex;align-items:center;justify-content:center;width:18px;height:18px;padding:0;border:0;border-radius:50%;background:transparent;color:var(--muted);font:400 14px/1 'IBM Plex Sans',sans-serif;cursor:pointer;flex:none}
+.sb-chat-file-remove:hover{background:var(--danger-hover-bg);color:var(--danger)}
+.sb-chat-file-remove:focus-visible{outline-offset:0}
 /* Markdown inside bot messages */
 .sb-md > :first-child{margin-top:0}.sb-md > :last-child{margin-bottom:0}
 .sb-md p{margin:0 0 10px}
@@ -528,7 +561,13 @@ html,body{margin:0;padding:0}
 .sb-detail-card{border:0;background:transparent;border-radius:0}
 .sb-detail-b{padding:0;gap:20px}
 .sb-detail-sec{background:var(--surface);border:1px solid var(--border);border-radius:12px;padding:16px}
-.sb-detail-h{border-bottom:0;padding:0 0 4px;min-height:0;background:transparent}
+.sb-detail-h{display:none}
 .sb-detail-title{display:none}
+.sb-detail-mobile-actions{display:flex;flex-direction:column;gap:10px}
+/* Empty status lines are moved out of the flow but not hidden with display:none,
+   so screen readers still see the live region and announce the first message. */
+.sb-detail-mobile-actions .sb-feedback:empty,
+.sb-detail-mobile-actions:not(:has([data-update],.sb-feedback:not(:empty))),
+[data-page-feedback]:empty{position:absolute;width:1px;height:1px;min-height:0;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
 }
 `;

@@ -3,7 +3,13 @@ import path from "path";
 
 import { getCachedTools } from "./mcp-client.js";
 import { getPluginUserIds } from "./plugin-user.js";
-import { removeIfSymlink } from "./script-runner.js";
+import { readPluginConfig, writePluginConfig } from "./plugin-config.js";
+import {
+  isValidPermissions,
+  pluginPermissionsPath,
+  readPluginPermissions,
+  writePluginPermissions,
+} from "./plugin-permissions.js";
 
 export const PLUGINS_DIR = "/plugins";
 export const GIT_INSTALLED_DIR_NAME = ".git-installed";
@@ -12,13 +18,32 @@ export const GIT_INSTALLED_DIR = path.join(PLUGINS_DIR, GIT_INSTALLED_DIR_NAME);
 
 export type BundleType = "script" | "mcp";
 
+export type BundleConfigFieldType = "secret" | "text" | "boolean" | "number" | "select";
+
+export interface BundleConfigField {
+  description: string;
+  required: boolean;
+  secret?: boolean;
+  type?: string;
+  options?: string[];
+  default?: unknown;
+}
+
+export interface ResolvedBundleConfigField {
+  description: string;
+  required: boolean;
+  type: BundleConfigFieldType;
+  options?: string[];
+  default?: unknown;
+}
+
 export interface BundleManifest {
   name: string;
   description: string;
   // Consumed by the website build for the public plugin listing; not used by the runner.
   summary?: string;
   type?: BundleType;
-  config?: Record<string, { description: string; required: boolean; default?: unknown }>;
+  config?: Record<string, BundleConfigField>;
   instructions?: string;
   init?: { entrypoint: string; async?: boolean };
 }
@@ -92,6 +117,105 @@ export function isBundleManifest(manifest: unknown): manifest is BundleManifest 
   return true;
 }
 
+const BUNDLE_CONFIG_FIELD_TYPES: readonly BundleConfigFieldType[] = [
+  "secret",
+  "text",
+  "boolean",
+  "number",
+  "select",
+];
+
+function isBundleConfigFieldType(value: string): value is BundleConfigFieldType {
+  return (BUNDLE_CONFIG_FIELD_TYPES as readonly string[]).includes(value);
+}
+
+function isSelectOptions(value: unknown): value is string[] {
+  return (
+    Array.isArray(value) &&
+    value.length > 0 &&
+    // An empty option would be indistinguishable from the "not set"
+    // placeholder in the settings page.
+    value.every((option) => typeof option === "string" && option.length > 0)
+  );
+}
+
+// Manifests are untrusted JSON, so an unknown `type` or a `select` without a
+// usable options list must not make a field unconfigurable. Falling back to
+// `secret` matches how every field behaved before types existed, and keeps a
+// malformed manifest from breaking install or update.
+export function resolveConfigField(
+  pluginName: string,
+  key: string,
+  field: BundleConfigField,
+): ResolvedBundleConfigField {
+  const buildResolved = (
+    type: BundleConfigFieldType,
+    options?: string[],
+  ): ResolvedBundleConfigField => {
+    const resolved: ResolvedBundleConfigField = {
+      description: field.description,
+      required: field.required,
+      type,
+    };
+    if (options !== undefined) {
+      resolved.options = options;
+    }
+    if ("default" in field) {
+      resolved.default = field.default;
+    }
+    return resolved;
+  };
+
+  const rawType: unknown = field.type;
+
+  if (rawType !== undefined) {
+    if (typeof rawType !== "string" || !isBundleConfigFieldType(rawType)) {
+      // The value is untrusted JSON, so it must never be stringified: an object
+      // can have a non-callable toString and throw. The plugin and key are
+      // enough to locate the bad manifest.
+      console.warn(
+        `[stavrobot-plugin-runner] Plugin "${pluginName}" config key "${key}" has an unknown config type (${typeof rawType}); falling back to secret`
+      );
+      return buildResolved("secret");
+    }
+
+    if (rawType === "select") {
+      const options: unknown = field.options;
+      if (!isSelectOptions(options)) {
+        console.warn(
+          `[stavrobot-plugin-runner] Plugin "${pluginName}" config key "${key}" declares type "select" without a non-empty array of non-empty string options; falling back to secret`
+        );
+        return buildResolved("secret");
+      }
+      return buildResolved("select", options);
+    }
+
+    return buildResolved(rawType);
+  }
+
+  // `secret: false` predates types and means a plain text field.
+  if (field.secret === false) {
+    return buildResolved("text");
+  }
+
+  return buildResolved("secret");
+}
+
+export function resolveConfigSchema(
+  pluginName: string,
+  manifestConfig: Record<string, BundleConfigField> | undefined,
+): Record<string, ResolvedBundleConfigField> {
+  if (manifestConfig === undefined) {
+    return {};
+  }
+
+  const schema: Record<string, ResolvedBundleConfigField> = {};
+  for (const [key, field] of Object.entries(manifestConfig)) {
+    schema[key] = resolveConfigField(pluginName, key, field);
+  }
+  return schema;
+}
+
 function isToolManifest(manifest: unknown): manifest is ToolManifest {
   if (
     typeof manifest !== "object" ||
@@ -123,48 +247,56 @@ function isToolManifest(manifest: unknown): manifest is ToolManifest {
   return true;
 }
 
-// Read the permissions array from config.json. If config.json doesn't exist,
-// has no permissions key, or the value is malformed (not an array of strings),
-// write ["*"] to config.json and return it. This ensures all existing plugins
-// get the default and the value is always valid when returned.
+// Return the permissions a plugin currently has, migrating them once from
+// config.json if the runner-owned file does not exist yet.
+//
+// Permissions used to live in config.json, which the plugin's own user owns.
+// Plugin code and the coder agent both run as that user, so a plugin could
+// edit its own permissions, or re-enable itself after the user disabled it.
+// The plugin user must therefore never have a way to change the value that
+// decides what the plugin may do, so the value now lives outside the plugin
+// directory.
 export function migratePermissions(bundleDir: string, pluginName: string): string[] {
-  const configPath = path.join(bundleDir, "config.json");
-  const rawConfig = readJsonFile(configPath);
-  const configObject =
-    typeof rawConfig === "object" && rawConfig !== null
-      ? (rawConfig as Record<string, unknown>)
-      : {};
-
-  const rawPermissions = configObject["permissions"];
-  const isValidPermissions =
-    Array.isArray(rawPermissions) &&
-    rawPermissions.every((item) => typeof item === "string");
-
-  if (isValidPermissions) {
-    return rawPermissions as string[];
+  const pluginsDir = path.dirname(bundleDir);
+  const storedPermissions = readPluginPermissions(pluginsDir, pluginName);
+  if (storedPermissions !== null) {
+    return storedPermissions;
   }
 
-  // Write the default permissions. Existing config keys are preserved.
-  const merged = { ...configObject, permissions: ["*"] };
-  removeIfSymlink(configPath);
-  fs.writeFileSync(configPath, JSON.stringify(merged, null, 2));
+  // The permissions in config.json were set through the web UI before the
+  // runner-owned file existed, so they are the user's choice and are kept.
+  // Anything else, including a malformed value, falls back to ["*"], which
+  // is what a plugin without a permissions key always had.
+  const configPath = path.join(bundleDir, "config.json");
+  const configObject = readPluginConfig(configPath);
+  const configPermissions = configObject?.["permissions"];
+  const permissions = isValidPermissions(configPermissions) ? configPermissions : ["*"];
 
-  // Fix ownership so the plugin user can read the file.
-  try {
-    const { uid, gid } = getPluginUserIds(pluginName);
-    fs.chownSync(configPath, uid, gid);
-  } catch (error) {
+  writePluginPermissions(pluginsDir, pluginName, permissions);
+
+  // config.json must never hold permissions after this point, so that no
+  // reader is ever tempted to trust it again. The file is rewritten through
+  // the no-follow helper, because the plugin user owns the directory.
+  if (configObject !== null && "permissions" in configObject) {
+    delete configObject["permissions"];
+
     // The plugin user may not exist yet during early startup; log and continue.
-    const message = error instanceof Error ? error.message : String(error);
-    console.warn(
-      `[solonbot-plugin-runner] Could not chown config.json for "${pluginName}" during permissions migration: ${message}`
-    );
+    let owner: { uid: number; gid: number } | undefined;
+    try {
+      owner = getPluginUserIds(pluginName);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      console.warn(
+        `[stavrobot-plugin-runner] Could not chown config.json for "${pluginName}" during permissions migration: ${message}`
+      );
+    }
+    writePluginConfig(configPath, JSON.stringify(configObject, null, 2), owner);
   }
 
   console.log(
-    `[solonbot-plugin-runner] Wrote default permissions ["*"] to config.json for plugin "${pluginName}"`
+    `[stavrobot-plugin-runner] Migrated permissions for plugin "${pluginName}" to ${pluginPermissionsPath(pluginsDir, pluginName)}`
   );
-  return ["*"];
+  return permissions;
 }
 
 export function loadBundles(pluginsDir: string = PLUGINS_DIR): void {
@@ -172,7 +304,7 @@ export function loadBundles(pluginsDir: string = PLUGINS_DIR): void {
   try {
     topLevelEntries = fs.readdirSync(pluginsDir);
   } catch {
-    console.warn("[solonbot-plugin-runner] Plugins directory not found; no bundles loaded");
+    console.warn("[stavrobot-plugin-runner] Plugins directory not found; no bundles loaded");
     bundles = [];
     return;
   }
@@ -197,7 +329,7 @@ export function loadBundles(pluginsDir: string = PLUGINS_DIR): void {
     const rawBundleManifest = readJsonFile(bundleManifestPath);
 
     if (!isBundleManifest(rawBundleManifest)) {
-      console.warn(`[solonbot-plugin-runner] Skipping ${bundleDirName}: missing or invalid bundle manifest.json`);
+      console.warn(`[stavrobot-plugin-runner] Skipping ${bundleDirName}: missing or invalid bundle manifest.json`);
       continue;
     }
 
@@ -205,7 +337,7 @@ export function loadBundles(pluginsDir: string = PLUGINS_DIR): void {
 
     if (bundleName !== bundleDirName) {
       console.warn(
-        `[solonbot-plugin-runner] Skipping "${bundleDirName}": manifest name "${bundleName}" does not match directory name`
+        `[stavrobot-plugin-runner] Skipping "${bundleDirName}": manifest name "${bundleName}" does not match directory name`
       );
       continue;
     }
@@ -227,7 +359,7 @@ export function loadBundles(pluginsDir: string = PLUGINS_DIR): void {
         permissions,
       });
       console.log(
-        `[solonbot-plugin-runner] Loaded MCP bundle "${bundleName}" with ${cachedTools.length} cached tool(s)`
+        `[stavrobot-plugin-runner] Loaded MCP bundle "${bundleName}" with ${cachedTools.length} cached tool(s)`
       );
       continue;
     }
@@ -237,7 +369,7 @@ export function loadBundles(pluginsDir: string = PLUGINS_DIR): void {
     try {
       toolDirEntries = fs.readdirSync(bundleDir);
     } catch {
-      console.warn(`[solonbot-plugin-runner] Cannot read bundle directory ${bundleDirName}`);
+      console.warn(`[stavrobot-plugin-runner] Cannot read bundle directory ${bundleDirName}`);
       continue;
     }
 
@@ -262,7 +394,7 @@ export function loadBundles(pluginsDir: string = PLUGINS_DIR): void {
           typeof (rawToolManifest as Record<string, unknown>)["entrypoint"] === "string"
         ) {
           console.warn(
-            `[solonbot-plugin-runner] Skipping tool "${(rawToolManifest as Record<string, unknown>)["name"] as string}" in bundle "${bundleName}": manifest.json failed validation (missing or invalid "parameters")`
+            `[stavrobot-plugin-runner] Skipping tool "${(rawToolManifest as Record<string, unknown>)["name"] as string}" in bundle "${bundleName}": manifest.json failed validation (missing or invalid "parameters")`
           );
         }
         continue;
@@ -276,14 +408,11 @@ export function loadBundles(pluginsDir: string = PLUGINS_DIR): void {
       tools.push({ toolDir, manifest: rawToolManifest });
     }
 
-    // Ensure config.json has a permissions key. If missing, write the default
-    // ["*"] so all existing plugins are treated as fully enabled. This runs on
-    // every loadBundles() call, which is safe because existing values win.
     const permissions = migratePermissions(bundleDir, bundleName);
 
     loadedBundles.push({ bundleDir, manifest: rawBundleManifest, type: "script", tools, permissions });
     console.log(
-      `[solonbot-plugin-runner] Loaded bundle "${bundleName}" with ${tools.length} tool(s)`
+      `[stavrobot-plugin-runner] Loaded bundle "${bundleName}" with ${tools.length} tool(s)`
     );
   }
 

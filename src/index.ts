@@ -3,6 +3,7 @@ import http from "http";
 import path from "path";
 import { fileURLToPath } from "url";
 import type { Pool } from "pg";
+import type { Config } from "./config.js";
 import { loadConfig } from "./config.js";
 import { loadAllowlist } from "./allowlist.js";
 import { initInternalFetch } from "./internal-fetch.js";
@@ -52,6 +53,8 @@ import { serveHomePage } from "./home.js";
 import { serveSharedStylesheet, serveFontFile } from "./assets.js";
 import { handleEmailWebhookRequest } from "./email.js";
 import { handlePebbleIndexWebhookRequest } from "./pebble-index.js";
+import { handleOpenAiApiRequest } from "./openai-api.js";
+import { handleBotMessageRequest, handleBotVerifyRequest } from "./bot.js";
 import { initializeEmailTransport } from "./email-api.js";
 import { log } from "./log.js";
 
@@ -65,6 +68,22 @@ const CSP_HEADER_VALUE =
 
 export function isPublicRoute(method: string, pathname: string): boolean {
   if (method === "POST" && pathname === "/email/webhook") {
+    return true;
+  }
+  // The OpenAI-compatible routes are public because their clients (e.g. the Even
+  // glasses) cannot send Basic auth. The handler requires a bearer token from the
+  // [openaiApi] config section instead, and answers 404 when the section is absent.
+  if (method === "GET" && pathname === "/v1/models") {
+    return true;
+  }
+  if (method === "POST" && pathname === "/v1/chat/completions") {
+    return true;
+  }
+  // Bot messaging between two Stavrobot instances is public because the peer
+  // cannot send this app's password. The message route checks the bot allowlist
+  // and proves the sender by a call-back before it acts on anything the sender
+  // supplied; the verify route answers only for a token this app issued itself.
+  if (method === "POST" && (pathname === "/bot/message" || pathname === "/bot/verify")) {
     return true;
   }
   // Pages have per-row auth: the route handler checks is_public and enforces auth itself.
@@ -166,7 +185,7 @@ export async function handleChatRequest(
         // Reject paths outside the uploads directory to prevent arbitrary file reads.
         const normalized = path.normalize((item as Record<string, unknown>).storedPath as string);
         if (!normalized.startsWith(uploadsPrefix)) {
-          log.warn("[solonbot] Rejecting attachment with path outside uploads directory:", normalized);
+          log.warn("[stavrobot] Rejecting attachment with path outside uploads directory:", normalized);
           return false;
         }
         return true;
@@ -210,11 +229,11 @@ export async function handleChatRequest(
           typeof (item as Record<string, unknown>).mimeType === "string"
         );
       });
-      log.debug("[solonbot] Received", rawFiles.length, "file(s) via 'files' field");
+      log.debug("[stavrobot] Received", rawFiles.length, "file(s) via 'files' field");
       for (const rawFile of rawFiles) {
         const buffer = Buffer.from(rawFile.data, "base64");
         if (buffer.length > 10 * 1024 * 1024) {
-          log.warn("[solonbot] Skipping file", rawFile.filename, "— decoded size", buffer.length, "exceeds 10 MB limit");
+          log.warn("[stavrobot] Skipping file", rawFile.filename, "— decoded size", buffer.length, "exceeds 10 MB limit");
           continue;
         }
         const { storedPath } = await saveAttachment(buffer, rawFile.filename, rawFile.mimeType);
@@ -242,7 +261,7 @@ export async function handleChatRequest(
     if (asyncRequested) {
       // Keep async calls on the same queue so ordering and owner steering still apply.
       void enqueuePromise.catch((error: unknown) => {
-        log.error("[solonbot] Error processing asynchronous chat request:", error);
+        log.error("[stavrobot] Error processing asynchronous chat request:", error);
       });
       response.writeHead(202, { "Content-Type": "application/json" });
       response.end(JSON.stringify({ accepted: true }));
@@ -259,7 +278,7 @@ export async function handleChatRequest(
       response.end(JSON.stringify({ error: "Request body too large" }));
       return;
     }
-    log.error("[solonbot] Error handling request:", error);
+    log.error("[stavrobot] Error handling request:", error);
     const errorMessage = error instanceof Error ? error.message : String(error);
     response.writeHead(500, { "Content-Type": "application/json" });
     response.end(JSON.stringify({ error: errorMessage }));
@@ -343,7 +362,7 @@ export async function handlePageQueryRequest(
       if (!checkBasicAuth(request, password)) {
         response.writeHead(401, {
           "Content-Type": "application/json",
-          "WWW-Authenticate": `Basic realm="solonbot"`,
+          "WWW-Authenticate": `Basic realm="stavrobot"`,
         });
         response.end(JSON.stringify({ error: "Unauthorized" }));
         return;
@@ -373,7 +392,7 @@ export async function handlePageQueryRequest(
       paramValues.push(value);
     }
 
-    log.info(`[solonbot] Page query: ${pagePath}/${queryName}`, parameterizedSql);
+    log.info(`[stavrobot] Page query: ${pagePath}/${queryName}`, parameterizedSql);
     const client = await pool.connect();
     let result;
     try {
@@ -390,7 +409,7 @@ export async function handlePageQueryRequest(
     response.writeHead(200, { "Content-Type": "application/json" });
     response.end(JSON.stringify(result.rows));
   } catch (error) {
-    log.error("[solonbot] Error handling page query request:", error);
+    log.error("[stavrobot] Error handling page query request:", error);
     const errorMessage = error instanceof Error ? error.message : String(error);
     response.writeHead(500, { "Content-Type": "application/json" });
     response.end(JSON.stringify({ error: errorMessage }));
@@ -476,13 +495,13 @@ export async function handlePageMutationRequest(
     }
 
     // Mutations are not run in a READ ONLY transaction — they are allowed to write.
-    log.info(`[solonbot] Page mutation: ${pagePath}/${mutationName}`, parameterizedSql);
+    log.info(`[stavrobot] Page mutation: ${pagePath}/${mutationName}`, parameterizedSql);
     const result = await pool.query(parameterizedSql, paramValues);
 
     response.writeHead(200, { "Content-Type": "application/json" });
     response.end(JSON.stringify({ rowCount: result.rowCount, rows: result.rows }));
   } catch (error) {
-    log.error("[solonbot] Error handling page mutation request:", error);
+    log.error("[stavrobot] Error handling page mutation request:", error);
     const errorMessage = error instanceof Error ? error.message : String(error);
     response.writeHead(500, { "Content-Type": "application/json" });
     response.end(JSON.stringify({ error: errorMessage }));
@@ -516,18 +535,18 @@ async function handlePageRequest(
       if (!checkBasicAuth(request, password)) {
         response.writeHead(401, {
           "Content-Type": "application/json",
-          "WWW-Authenticate": `Basic realm="solonbot"`,
+          "WWW-Authenticate": `Basic realm="stavrobot"`,
         });
         response.end(JSON.stringify({ error: "Unauthorized" }));
         return;
       }
     }
 
-    log.info(`[solonbot] Serving page: ${pagePath} (public: ${page.isPublic})`);
+    log.info(`[stavrobot] Serving page: ${pagePath} (public: ${page.isPublic})`);
     response.writeHead(200, { "Content-Type": page.mimetype });
     response.end(page.data);
   } catch (error) {
-    log.error("[solonbot] Error handling page request:", error);
+    log.error("[stavrobot] Error handling page request:", error);
     const errorMessage = error instanceof Error ? error.message : String(error);
     response.writeHead(500, { "Content-Type": "application/json" });
     response.end(JSON.stringify({ error: errorMessage }));
@@ -562,18 +581,45 @@ async function main(): Promise<void> {
     initializeEmailTransport(config.email);
   }
 
-  const server = http.createServer((request: http.IncomingMessage, response: http.ServerResponse): void => {
-    const url = new URL(request.url || "/", `http://${request.headers.host}`);
+  const server = createAppServer(config, pool);
+  const port = process.env.PORT ? parseInt(process.env.PORT, 10) : 3000;
+  server.listen(port, () => {
+    log.info(`Server listening on port ${port}`);
+  });
+
+  if (config.authFile !== undefined) {
+    startBackgroundTokenRefresh(config);
+  }
+}
+
+export function createAppServer(config: Config, pool: Pool): http.Server {
+  return http.createServer((request: http.IncomingMessage, response: http.ServerResponse): void => {
+    // The request target is resolved against a fixed base instead of the Host header.
+    // The Host header is attacker-controlled, and a malformed value (for example one
+    // containing a space) used to make this constructor throw outside every try/catch,
+    // which terminated the process before authentication ran. Only the pathname and
+    // search parameters are read from the result, so the fixed base has no effect on
+    // routing. An absolute-form target can still be malformed enough to throw, which is
+    // answered as a bad request rather than an uncaught exception.
+    let url: URL;
+    try {
+      url = new URL(request.url || "/", "http://localhost");
+    } catch {
+      log.warn("[stavrobot] Rejecting request with a malformed request target:", request.url);
+      response.writeHead(400, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({ error: "Malformed request target" }));
+      return;
+    }
     const pathname = url.pathname;
 
     response.setHeader("Content-Security-Policy", CSP_HEADER_VALUE);
 
     if (config.password !== undefined && !isPublicRoute(request.method ?? "", pathname)) {
       if (!checkBasicAuth(request, config.password)) {
-        log.info("[solonbot] Unauthorized request:", request.method, pathname);
+        log.info("[stavrobot] Unauthorized request:", request.method, pathname);
         response.writeHead(401, {
           "Content-Type": "application/json",
-          "WWW-Authenticate": `Basic realm="solonbot"`,
+          "WWW-Authenticate": `Basic realm="stavrobot"`,
         });
         response.end(JSON.stringify({ error: "Unauthorized" }));
         return;
@@ -599,6 +645,15 @@ async function main(): Promise<void> {
       }
     } else if (request.method === "POST" && pathname === "/pebble-index/webhook") {
       handlePebbleIndexWebhookRequest(request, response);
+    } else if (
+      (request.method === "GET" && pathname === "/v1/models") ||
+      (request.method === "POST" && pathname === "/v1/chat/completions")
+    ) {
+      void handleOpenAiApiRequest(request, response, config.openaiApi?.token, pathname);
+    } else if (request.method === "POST" && pathname === "/bot/message") {
+      void handleBotMessageRequest(request, response, config, pool);
+    } else if (request.method === "POST" && pathname === "/bot/verify") {
+      void handleBotVerifyRequest(request, response);
     } else if (request.method === "GET" && pathname === "/login") {
       serveLoginPage(response, config);
     } else if (request.method === "GET" && pathname === "/login/events") {
@@ -672,15 +727,6 @@ async function main(): Promise<void> {
       response.end(JSON.stringify({ error: "Not found" }));
     }
   });
-
-  const port = process.env.PORT ? parseInt(process.env.PORT, 10) : 3000;
-  server.listen(port, () => {
-    log.info(`Server listening on port ${port}`);
-  });
-
-  if (config.authFile !== undefined) {
-    startBackgroundTokenRefresh(config);
-  }
 }
 
 // Only run main() when this file is the entry point, not when imported by tests.

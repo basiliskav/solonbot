@@ -16,7 +16,6 @@ export function buildPromptSuffix(publicHostname: string): string {
 export const AUTO_SEARCH_MIN_LENGTH = 10;
 export const AUTO_SEARCH_LIMIT = 5;
 export const AUTO_SEARCH_SNIPPET_LENGTH = 200;
-export const AUTO_SEARCH_SOURCES = ["signal", "telegram", "whatsapp", "email"];
 
 function buildKeywordSnippet(text: string, query: string): string {
   const words = query.split(/\s+/).filter((word) => word.length > 2);
@@ -211,7 +210,7 @@ export function selectCompactionCutIndex(messages: AgentMessage[], compactionTok
   if (backwardIndex <= 0) {
     return null;
   }
-  log.info(`[solonbot] Forward scan found no user message, fell back to backward scan (cutIndex=${backwardIndex}).`);
+  log.info(`[stavrobot] Forward scan found no user message, fell back to backward scan (cutIndex=${backwardIndex}).`);
   return backwardIndex;
 }
 
@@ -326,7 +325,7 @@ export function truncateContext(messages: AgentMessage[], tokenBudget: number): 
     }
   }
 
-  log.info(`[solonbot] truncateContext: reduced estimated tokens from ${Math.round(estimateTokens(messages))} to ${Math.round(estimateTokens(result))} (budget: ${tokenBudget})`);
+  log.info(`[stavrobot] truncateContext: reduced estimated tokens from ${Math.round(estimateTokens(messages))} to ${Math.round(estimateTokens(result))} (budget: ${tokenBudget})`);
 
   return result;
 }
@@ -484,7 +483,7 @@ export async function escalatingSummarize(
   // Level 2: bullet-point prompt targeting half the input's estimated token count.
   const targetTokens = Math.round(inputLength / 3 / 2);
   const level1NonTextBlocks = level1Response.content.filter((block) => block.type !== "text").length;
-  log.info(`[solonbot] Compaction level 1 failed (textLength=${level1Text.length}, input=${inputLength}, stopReason=${level1Response.stopReason}, errorMessage=${level1Response.errorMessage}, nonTextBlocks=${level1NonTextBlocks}), attempting level 2 bullet-point summary (target: ${targetTokens} tokens).`);
+  log.info(`[stavrobot] Compaction level 1 failed (textLength=${level1Text.length}, input=${inputLength}, stopReason=${level1Response.stopReason}, errorMessage=${level1Response.errorMessage}, nonTextBlocks=${level1NonTextBlocks}), attempting level 2 bullet-point summary (target: ${targetTokens} tokens).`);
 
   const bulletPrompt = config.compactionBulletPrompt.replace("{target}", String(targetTokens));
 
@@ -523,7 +522,7 @@ export async function escalatingSummarize(
   // material, which connects to the kept context). The marker goes at the start
   // because the start is what gets cut.
   const level2NonTextBlocks = level2Response.content.filter((block) => block.type !== "text").length;
-  log.info(`[solonbot] Compaction level 2 failed (textLength=${level2Text.length}, input=${inputLength}, stopReason=${level2Response.stopReason}, errorMessage=${level2Response.errorMessage}, nonTextBlocks=${level2NonTextBlocks}), falling back to level 3 truncation.`);
+  log.info(`[stavrobot] Compaction level 2 failed (textLength=${level2Text.length}, input=${inputLength}, stopReason=${level2Response.stopReason}, errorMessage=${level2Response.errorMessage}, nonTextBlocks=${level2NonTextBlocks}), falling back to level 3 truncation.`);
 
   const marker = "[truncated due to compaction failure]\n";
   const effectiveContext = compactionThreshold / COMPACTION_THRESHOLD_FRACTION;

@@ -53,7 +53,7 @@ export function resolveOAuthAuth(providerId: string): OAuthAuth | undefined {
 const LOGO_SVG =
   '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="7" width="16" height="12" rx="3"></rect><path d="M12 7V4"></path><circle cx="9" cy="13" r="1" fill="currentColor"></circle><circle cx="15" cy="13" r="1" fill="currentColor"></circle></svg>';
 
-const BRAND_HTML = `<div class="sb-brand sb-auth-brand"><div class="sb-logo">${LOGO_SVG}</div>Solonbot</div>`;
+const BRAND_HTML = `<div class="sb-brand sb-auth-brand"><div class="sb-logo">${LOGO_SVG}</div>Stavrobot</div>`;
 
 const EXTERNAL_ICON =
   '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"></path></svg>';
@@ -83,7 +83,7 @@ function buildLoginPageHtml(providerName: string): string {
   <div class="sb-auth-h">
     <span class="sb-label">Provider login</span>
     <h1 id="login-title">Connect to ${escapedProviderName}</h1>
-    <p class="sb-muted" id="login-subtitle">Solonbot needs your permission to use your account.</p>
+    <p class="sb-muted" id="login-subtitle">Stavrobot needs your permission to use your account.</p>
   </div>
   <div>
     <div class="sb-state" id="state-connecting" aria-busy="true">
@@ -137,7 +137,7 @@ function buildLoginPageHtml(providerName: string): string {
     <div class="sb-state is-success" id="state-success" hidden>
       <div class="sb-state-icon">${CHECK_ICON}</div>
       <strong>Connected</strong>
-      <p>Solonbot can now use your ${escapedProviderName} account.</p>
+      <p>Stavrobot can now use your ${escapedProviderName} account.</p>
       <a class="sb-btn sb-btn-primary" href="/">Go to Overview</a>
     </div>
     <div class="sb-state is-error" id="state-failure" hidden>
@@ -173,7 +173,7 @@ function buildLoginPageHtml(providerName: string): string {
       subtitle.textContent = "Type this code on the provider's site.";
       subtitle.hidden = false;
     } else if (name === "connecting" || name === "redirect") {
-      subtitle.textContent = "Solonbot needs your permission to use your account.";
+      subtitle.textContent = "Stavrobot needs your permission to use your account.";
       subtitle.hidden = false;
     } else {
       subtitle.hidden = true;
@@ -416,7 +416,7 @@ function waitForPrompt(prompt: AuthPrompt, flowSignal: AbortSignal): Promise<str
         signal.removeEventListener("abort", abortPendingPrompt);
       };
     }
-    log.debug(`[solonbot] handleLoginEvents: prompt called (${prompt.type}), sending prompt event`);
+    log.debug(`[stavrobot] handleLoginEvents: prompt called (${prompt.type}), sending prompt event`);
     sendActiveSseEvent("prompt", { message: prompt.message });
   });
 }
@@ -495,14 +495,14 @@ export async function handleLoginEvents(
   // reconnects automatically, and we replay the stored state so the user sees
   // the same auth URL and prompt they saw before the reload.
   if (loginFlowActive) {
-    log.debug("[solonbot] handleLoginEvents: attaching new SSE connection to existing flow");
+    log.debug("[stavrobot] handleLoginEvents: attaching new SSE connection to existing flow");
 
     activeResponse = response;
     activeIsConnected = true;
     const thisResponse = response;
 
     request.on("close", () => {
-      log.debug("[solonbot] handleLoginEvents: reconnected client disconnected");
+      log.debug("[stavrobot] handleLoginEvents: reconnected client disconnected");
       if (thisResponse === activeResponse) {
         activeIsConnected = false;
       }
@@ -536,13 +536,13 @@ export async function handleLoginEvents(
   activeIsConnected = true;
 
   request.on("close", () => {
-    log.debug(`[solonbot] handleLoginEvents: client disconnected (flow ${flowId})`);
+    log.debug(`[stavrobot] handleLoginEvents: client disconnected (flow ${flowId})`);
     if (flowId === loginFlowCounter) {
       activeIsConnected = false;
     }
   });
 
-  log.debug(`[solonbot] handleLoginEvents: starting login flow ${flowId} for provider "${config.provider}"`);
+  log.debug(`[stavrobot] handleLoginEvents: starting login flow ${flowId} for provider "${config.provider}"`);
 
   // Per-flow AbortController so we can cancel oauth.login() on timeout.
   // This is captured in the timeout closure below; clearFlowState resets the
@@ -555,7 +555,7 @@ export async function handleLoginEvents(
   // the user abandons the login page.
   flowTimeoutHandle = setTimeout(() => {
     if (flowId === loginFlowCounter && loginFlowActive) {
-      log.warn(`[solonbot] handleLoginEvents: flow ${flowId} timed out after ${FLOW_TIMEOUT_MS / 1000}s`);
+      log.warn(`[stavrobot] handleLoginEvents: flow ${flowId} timed out after ${FLOW_TIMEOUT_MS / 1000}s`);
       loginCancelled = true;
       const pendingReject = pendingPromptReject;
       if (pendingReject !== null) {
@@ -592,12 +592,12 @@ export async function handleLoginEvents(
       notify: (event): void => {
         switch (event.type) {
           case "auth_url":
-            log.debug("[solonbot] handleLoginEvents: auth_url received, sending auth event");
+            log.debug("[stavrobot] handleLoginEvents: auth_url received, sending auth event");
             lastAuthEvent = { url: event.url, instructions: event.instructions };
             sendActiveSseEvent("auth", { url: event.url, instructions: event.instructions });
             return;
           case "device_code":
-            log.debug("[solonbot] handleLoginEvents: device_code received, sending device_code event");
+            log.debug("[stavrobot] handleLoginEvents: device_code received, sending device_code event");
             lastDeviceCodeInfo = {
               userCode: event.userCode,
               verificationUri: event.verificationUri,
@@ -608,7 +608,7 @@ export async function handleLoginEvents(
             return;
           case "progress":
           case "info":
-            log.debug(`[solonbot] handleLoginEvents: ${event.type}:`, event.message);
+            log.debug(`[stavrobot] handleLoginEvents: ${event.type}:`, event.message);
             sendActiveSseEvent("progress", { message: event.message });
             return;
         }
@@ -621,15 +621,15 @@ export async function handleLoginEvents(
 
         if (prompt.type === "select") {
           const options = prompt.options.map((option) => option.id).join(", ");
-          log.debug(`[solonbot] handleLoginEvents: select prompt received, options: [${options}]`);
+          log.debug(`[stavrobot] handleLoginEvents: select prompt received, options: [${options}]`);
           const preferenceOrder = ["copy_code", "device_code", "device-code", "browser"];
           for (const preferredId of preferenceOrder) {
             if (prompt.options.some((option) => option.id === preferredId)) {
-              log.debug(`[solonbot] handleLoginEvents: select prompt picking '${preferredId}'`);
+              log.debug(`[stavrobot] handleLoginEvents: select prompt picking '${preferredId}'`);
               return preferredId;
             }
           }
-          log.debug(`[solonbot] handleLoginEvents: select prompt has no preferred option, picking first: ${prompt.options[0].id}`);
+          log.debug(`[stavrobot] handleLoginEvents: select prompt has no preferred option, picking first: ${prompt.options[0].id}`);
           return prompt.options[0].id;
         }
 
@@ -637,7 +637,7 @@ export async function handleLoginEvents(
       },
     });
 
-    log.debug("[solonbot] handleLoginEvents: login succeeded, saving credentials");
+    log.debug("[stavrobot] handleLoginEvents: login succeeded, saving credentials");
 
     const authFile = config.authFile;
     let existingCredentials: Record<string, OAuthCredentials> = {};
@@ -656,7 +656,7 @@ export async function handleLoginEvents(
     fs.mkdirSync(authDir, { recursive: true });
     fs.writeFileSync(authFile, JSON.stringify(existingCredentials, null, 2), "utf-8");
 
-    log.debug("[solonbot] handleLoginEvents: credentials written to", authFile);
+    log.debug("[stavrobot] handleLoginEvents: credentials written to", authFile);
 
     if (activeIsConnected && activeResponse !== null) {
       sendSseEvent(activeResponse, "success", {});
@@ -664,7 +664,7 @@ export async function handleLoginEvents(
     }
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    log.error("[solonbot] handleLoginEvents: login failed:", message);
+    log.error("[stavrobot] handleLoginEvents: login failed:", message);
     if (activeIsConnected && activeResponse !== null) {
       sendSseEvent(activeResponse, "error_event", { message });
       activeResponse.end();
@@ -713,7 +713,7 @@ export async function handleLoginRespond(
     return;
   }
 
-  log.debug("[solonbot] handleLoginRespond: resolving pending prompt");
+  log.debug("[stavrobot] handleLoginRespond: resolving pending prompt");
   const resolver = pendingPromptResolver;
   clearPendingPrompt();
   resolver(value);

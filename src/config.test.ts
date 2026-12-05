@@ -24,7 +24,7 @@ function setupMocks(toml: string): void {
     if (path === "prompts/system-prompt.txt") return "You are a bot.";
     if (path === "prompts/compaction-prompt.txt") return "Compaction prompt.";
     if (path === "prompts/compaction-bullet-prompt.txt") return "Bullet prompt. Target: {target} tokens maximum.";
-    if (path === "prompts/agent-prompt.txt") return "You are Solonbot.";
+    if (path === "prompts/agent-prompt.txt") return "You are Stavrobot.";
     throw new Error(`Unexpected readFileSync call: ${String(path)}`);
   });
 }
@@ -40,6 +40,20 @@ describe("parseConfig", (): void => {
 
     expect(config.owner.name).toBe("Stavros");
     expect(mockReadFileSync).not.toHaveBeenCalled();
+  });
+
+  it("defaults cacheRetention to short when omitted", (): void => {
+    expect(parseConfig(BASE_TOML).cacheRetention).toBe("short");
+  });
+
+  it("rejects an unknown cacheRetention value", (): void => {
+    expect(() => parseConfig(BASE_TOML.replace("[owner]", 'cacheRetention = "medium"\n\n[owner]'))).toThrow(
+      'Config cacheRetention must be one of: short, long. Got: "medium".',
+    );
+  });
+
+  it("accepts cacheRetention long", (): void => {
+    expect(parseConfig(BASE_TOML.replace("[owner]", 'cacheRetention = "long"\n\n[owner]')).cacheRetention).toBe("long");
   });
 
   it("requires a non-empty password", (): void => {
@@ -136,7 +150,7 @@ telegram = "987654321"
     setupMocks(BASE_TOML);
     const { loadConfig } = await import("./config.js");
     const config = loadConfig();
-    expect(config.baseAgentPrompt).toBe("You are Solonbot.");
+    expect(config.baseAgentPrompt).toBe("You are Stavrobot.");
   });
 });
 
