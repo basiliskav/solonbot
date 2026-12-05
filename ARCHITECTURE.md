@@ -503,8 +503,10 @@ Plugins live in `/plugins/<name>/` (shared volume between `plugin-runner` and `c
   default network with `app`. Fork-specific exception: `plugin-runner` also joins the
   `database` network because the fitness-db plugin connects to Postgres directly as the
   restricted role `fitness_plugin`. Plugins can therefore reach the port, but only that
-  plugin has credentials; each plugin's `config.json` sits in its plugin directory, which is owned by that plugin's user with mode 0700, so other plugins cannot read it, and the main DB
-  password is not available to `plugin-runner`. `python-runner` and `coder` stay off it.
+  plugin has credentials; each plugin's `config.json` sits in its plugin directory, which
+  is owned by that plugin's user with mode 0700, so other plugins cannot read it, and the
+  main DB password is not available to `plugin-runner`. `python-runner` and `coder` stay
+  off it.
 - `python-runner` (`run_python`) gives each call a fresh `/tmp/python-runner-run-<random>/`
   directory with a root-owned, mode 0711 parent. The root server writes the input files
   into `input/` while it is still root-owned, using `O_EXCL|O_NOFOLLOW` and `fchown`, and
