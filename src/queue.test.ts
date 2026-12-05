@@ -23,12 +23,15 @@ vi.mock("./agent/index.js", () => ({
 }));
 vi.mock("./signal.js", () => ({
   sendSignalMessage: vi.fn(),
+  sendSignalTyping: vi.fn(),
 }));
 vi.mock("./telegram-api.js", () => ({
   sendTelegramMessage: vi.fn(),
+  sendTelegramTyping: vi.fn(),
 }));
 vi.mock("./whatsapp-api.js", () => ({
   sendWhatsappTextMessage: vi.fn(),
+  sendWhatsappPresence: vi.fn(),
 }));
 vi.mock("./database.js", () => ({
   getOwnerInterlocutorId: vi.fn().mockReturnValue(1),
@@ -45,7 +48,7 @@ vi.mock("./allowlist.js", () => ({
 import { handlePrompt, formatUserMessage } from "./agent/index.js";
 import { getMainAgentId, isOwnerIdentity, resolveInterlocutor } from "./database.js";
 import { isInAllowlist, recordRejectedSender } from "./allowlist.js";
-import { sendSignalMessage } from "./signal.js";
+import { sendSignalMessage, sendSignalTyping } from "./signal.js";
 import { sendTelegramMessage } from "./telegram-api.js";
 import { sendWhatsappTextMessage } from "./whatsapp-api.js";
 import { initializeQueue, enqueueMessage, MAX_RETRIES, NOTHING_TO_REPORT } from "./queue.js";
@@ -61,6 +64,7 @@ const mockRecordRejectedSender = vi.mocked(recordRejectedSender);
 const mockSendSignalMessage = vi.mocked(sendSignalMessage);
 const mockSendTelegramMessage = vi.mocked(sendTelegramMessage);
 const mockSendWhatsappTextMessage = vi.mocked(sendWhatsappTextMessage);
+const mockSendSignalTyping = vi.mocked(sendSignalTyping);
 
 // Minimal stubs — the queue only passes these through to handlePrompt, which is mocked.
 const mockAbort = vi.fn();
@@ -243,7 +247,9 @@ describe("processQueue non-retryable 400 error handling", () => {
 
     vi.useFakeTimers();
     const resultPromise = enqueueMessage("hello", source, sender);
-    await vi.runAllTimersAsync();
+    // Advance a fixed window instead of draining every timer: the typing
+    // indicator's refresh interval would otherwise keep rescheduling itself.
+    await vi.advanceTimersByTimeAsync(30_000 * MAX_RETRIES);
     vi.useRealTimers();
 
     // Must resolve, not reject — no unhandled rejection.
@@ -502,6 +508,27 @@ describe("message routing", () => {
     expect(mockResolveInterlocutor).not.toHaveBeenCalled();
   });
 
+  it("routes the senderless openai-api source to the main agent under its own name", async () => {
+    mockHandlePrompt.mockResolvedValueOnce("reply");
+    const result = await enqueueMessage("hello", "openai-api");
+
+    expect(result).toBe("reply");
+    expect(mockHandlePrompt).toHaveBeenCalledOnce();
+    const routingArgument = mockHandlePrompt.mock.calls[0][4] as RoutingResult;
+    expect(routingArgument.isMainAgent).toBe(true);
+    expect(routingArgument.agentId).toBe(1);
+    expect(routingArgument.senderLabel).toBe("openai-api");
+    expect(mockIsInAllowlist).not.toHaveBeenCalled();
+    expect(mockResolveInterlocutor).not.toHaveBeenCalled();
+  });
+
+  it("drops any other non-gated source that has no sender", async () => {
+    const result = await enqueueMessage("hello", "pebble-index");
+
+    expect(result).toBe("");
+    expect(mockHandlePrompt).not.toHaveBeenCalled();
+  });
+
   it("routes agent-to-agent messages to the target agent", async () => {
     mockResolveInterlocutor.mockResolvedValue(null);
 
@@ -521,6 +548,56 @@ describe("message routing", () => {
 
     expect(result).toBe("");
     expect(mockHandlePrompt).not.toHaveBeenCalled();
+  });
+});
+
+describe("typing indicator", () => {
+  it("stops the indicator when the turn fails", async () => {
+    mockIsOwnerIdentity.mockReturnValue(true);
+    mockHandlePrompt.mockRejectedValueOnce(
+      new Error('Agent error: "400 {"type":"error","error":{"type":"invalid_request_error","message":"orphaned tool_result"}}"'),
+    );
+
+    await enqueueMessage("hello", "signal", "+1234567890");
+
+    // The clear is enqueued behind the show on the indicator's serial chain, so
+    // give the fire-and-forget chain a tick to run it.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    // The start call must be paired with a stop even though the turn threw, or
+    // the contact would see the bot typing forever.
+    expect(mockSendSignalTyping.mock.calls).toEqual([
+      ["+1234567890", false],
+      ["+1234567890", true],
+    ]);
+  });
+
+  it("does not start the indicator for a group message that does not address the bot", async () => {
+    mockIsInAllowlist.mockReturnValue(true);
+    mockResolveInterlocutor.mockResolvedValue({
+      interlocutorId: 42,
+      identityId: 10,
+      agentId: 5,
+      isOwner: false,
+      displayName: "Group chat",
+      mentionsOnly: false,
+    });
+
+    await enqueueMessage(
+      "chatter",
+      "signal",
+      "group.abc123",
+      undefined,
+      undefined,
+      { id: "42", name: "Alice" },
+      "The Group",
+      false,
+    );
+
+    // The group is still answered, but unaddressed chatter must not show the bot
+    // typing to every member.
+    expect(mockHandlePrompt).toHaveBeenCalledOnce();
+    expect(mockSendSignalTyping).not.toHaveBeenCalled();
   });
 });
 
@@ -732,6 +809,43 @@ describe("steering", () => {
     expect(mockSteer).not.toHaveBeenCalled();
 
     await promptPromise;
+  });
+
+  it("queues an owner message with attachments instead of steering it", async () => {
+    mockIsOwnerIdentity.mockReturnValue(true);
+    // The first turn hangs until the test releases it, so the attachment message is
+    // guaranteed to arrive while that turn is still running.
+    let releaseFirstTurn: () => void = () => undefined;
+    mockHandlePrompt.mockImplementationOnce(
+      () =>
+        new Promise<string>((resolve) => {
+          releaseFirstTurn = () => resolve("first done");
+        }),
+    );
+    mockHandlePrompt.mockResolvedValue("attachment done");
+
+    const attachment = { storedPath: "/tmp/stavrobot-temp/upload-abc.jpg", originalFilename: "photo.jpg", mimeType: "image/jpeg", size: 1024 };
+    const firstTurn = enqueueMessage("first message", "signal", "+1234567890");
+    await vi.waitFor(() => expect(mockHandlePrompt).toHaveBeenCalledOnce());
+
+    // Text, owner sender, interactive source, owner turn running: everything steering needs.
+    const attachmentTurn = enqueueMessage("look at this", "signal", "+1234567890", [attachment]);
+
+    // Release in a finally so a failing assertion doesn't leave the turn hanging
+    // and the queue stuck for every later test.
+    try {
+      expect(mockSteer).not.toHaveBeenCalled();
+      expect(mockHandlePrompt).toHaveBeenCalledOnce();
+    } finally {
+      releaseFirstTurn();
+    }
+    expect(await firstTurn).toBe("first done");
+    expect(await attachmentTurn).toBe("attachment done");
+
+    // The attachment message ran as its own turn and kept its attachment.
+    expect(mockHandlePrompt).toHaveBeenCalledTimes(2);
+    expect(mockHandlePrompt.mock.calls[1][2]).toBe("look at this");
+    expect(mockHandlePrompt.mock.calls[1][6]).toEqual([attachment]);
   });
 
   it("does not steer when the sender is not the owner on an interactive source", async () => {

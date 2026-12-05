@@ -84,14 +84,14 @@ export async function cleanupOldUploads(): Promise<void> {
       if (now - stat.mtimeMs > THREE_DAYS_MS) {
         if (isOutputDir) {
           await fs.promises.rm(filePath, { recursive: true, force: true });
-          log.info("[solonbot] Deleted old output directory:", filePath);
+          log.info("[stavrobot] Deleted old output directory:", filePath);
         } else {
           await fs.promises.unlink(filePath);
-          log.info("[solonbot] Deleted old upload:", filePath);
+          log.info("[stavrobot] Deleted old upload:", filePath);
         }
       }
     } catch (error) {
-      log.error("[solonbot] Error processing upload file during cleanup:", filePath, error);
+      log.error("[stavrobot] Error processing upload file during cleanup:", filePath, error);
     }
   }
 }
@@ -102,7 +102,7 @@ function tick(): void {
   const toFire = scheduledEntries.filter((entry) => entry.nextFireAt <= now);
 
   if (toFire.length > 0) {
-    log.info(`[solonbot] Cron tick: firing ${toFire.length} entries (ids: ${toFire.map((e) => e.id).join(", ")})`);
+    log.info(`[stavrobot] Cron tick: firing ${toFire.length} entries (ids: ${toFire.map((e) => e.id).join(", ")})`);
   }
 
   // Update in-memory state synchronously before any async work.
@@ -129,10 +129,10 @@ export async function initializeScheduler(pool: pg.Pool): Promise<void> {
   schedulerPool = pool;
   await loadEntries(pool);
   setInterval(tick, 60_000);
-  log.info(`[solonbot] Scheduler initialized with ${scheduledEntries.length} entries.`);
+  log.info(`[stavrobot] Scheduler initialized with ${scheduledEntries.length} entries.`);
 }
 
 export async function reloadScheduler(pool: pg.Pool): Promise<void> {
   await loadEntries(pool);
-  log.info(`[solonbot] Scheduler reloaded with ${scheduledEntries.length} entries.`);
+  log.info(`[stavrobot] Scheduler reloaded with ${scheduledEntries.length} entries.`);
 }

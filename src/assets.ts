@@ -27,7 +27,7 @@ function loadFontFiles(): Map<string, Buffer> {
   for (const [fileName, packagePath] of Object.entries(FONT_PACKAGE_PATHS)) {
     const resolvedPath = require.resolve(packagePath);
     fontFiles.set(fileName, fs.readFileSync(resolvedPath));
-    log.debug("[solonbot] assets: loaded font", fileName);
+    log.debug("[stavrobot] assets: loaded font", fileName);
   }
   return fontFiles;
 }
@@ -35,7 +35,7 @@ function loadFontFiles(): Map<string, Buffer> {
 const fontFiles = loadFontFiles();
 
 export function serveSharedStylesheet(response: http.ServerResponse): void {
-  log.debug("[solonbot] assets: serving shared stylesheet");
+  log.debug("[stavrobot] assets: serving shared stylesheet");
   response.writeHead(200, {
     "Content-Type": "text/css; charset=utf-8",
     "Cache-Control": "no-cache",
@@ -50,7 +50,7 @@ export function serveFontFile(response: http.ServerResponse, fileName: string): 
     response.end(JSON.stringify({ error: "Not found" }));
     return;
   }
-  log.debug("[solonbot] assets: serving font", fileName);
+  log.debug("[stavrobot] assets: serving font", fileName);
   response.writeHead(200, {
     "Content-Type": "font/woff2",
     "Cache-Control": "public, max-age=31536000, immutable",

@@ -7,11 +7,13 @@ The project's GitHub URL is https://github.com/skorokithakis/stavrobot/.
 ## Fork
 
 - This repository is Solonbot, a fork. Remote `origin` is https://github.com/basiliskav/solonbot (push here). Remote `upstream` is https://github.com/skorokithakis/stavrobot (never push or open PRs there). The upstream URL above refers to the original project.
-- Syncing: `git fetch upstream`, then merge `upstream/master` into `master` (do not rebase; history is already published). Conflicts are normally rename-only: take upstream's side, then re-apply the rename to the whole tree, including new upstream code. After syncing, `git diff upstream/master` should show only rename and fork-specific changes.
-- Renamed to solonbot: log tags (`[solonbot]`, `[solonbot-coder]`, `[solonbot-plugin-runner]`); Postgres default user/password/db in `docker-compose.yml`, `docker-compose.harbormaster.yml`, `env.example` and `src/config.ts`; `pg-backup.sh` filename prefix; "You are Solonbot" in prompts; Basic auth realm; user-visible UI product name; MCP client name; `upload.py` and `signal-bridge/bridge.py` docstrings.
-- Kept as stavrobot: `STAVROBOT_TEMP_DIR` (plugin API contract), `STAVROBOT_LOG_LEVEL`, `/tmp/stavrobot-temp`, the `stavrobot-run-` prefix, package names, `stavrobot.stavros.io` and `github.com/stavrobot` URLs (real external resources), docs (README body, `ARCHITECTURE.md`, `coder/PLUGIN.md`, `misc/SKILL-AUTHORING.md`), and `design/` mockups.
-- Other fork-specific change: the app port is bound to localhost in `docker-compose.yml` (`127.0.0.1:10567:3000`); keep it.
-- Other fork-specific change: `plugin-runner` joins the `database` network in `docker-compose.yml` (in addition to default) so the fitness-db plugin can reach Postgres as role `fitness_plugin`; keep it on upstream syncs, and after each sync verify fitness-db `describe_schema` still connects. `python-runner` and `coder` must stay off that network.
+- Syncing: `git fetch upstream`, then merge `upstream/master` into `master` (do not rebase; history is already published). For conflicts, take upstream's side. After syncing, `git diff upstream/master` should show only the fork files (this section, the README notice, the `ARCHITECTURE.md` database-network text, `docker-compose.yml`, `docker-compose.harbormaster.yml`, `env.example`, `scripts/pg-backup.sh`, `.gitignore`, and `.gnosis/entries.jsonl`).
+- The fork no longer renames anything: all names, log tags, Postgres defaults, and UI text stay as upstream, except for the backup prefix and Postgres password noted below. The bot's name is set via `customPrompt` in `config.toml` (e.g. `Your name is Solonbot.`). Existing deployments set the `POSTGRES_USER`, `POSTGRES_DB` and `POSTGRES_PASSWORD` env vars to their existing database values.
+- Fork-specific changes (keep them on upstream syncs):
+  - `plugin-runner` joins the `database` network in `docker-compose.yml` (in addition to default) so the fitness-db plugin can reach Postgres as role `fitness_plugin`. After each sync verify fitness-db `describe_schema` still connects. `python-runner` and `coder` must stay off that network.
+  - `scripts/pg-backup.sh` keeps the `solonbot-` backup filename prefix, because existing deployments' backups use it.
+  - `POSTGRES_PASSWORD` is required, with no `stavrobot` fallback, in `docker-compose.yml`, `docker-compose.harbormaster.yml` and `env.example`.
+- Per-instance override: `docker-compose.override.yml` (gitignored, untracked) attaches `plugin-runner` to the external `household-db` network and mounts `./data/plugin-ssh:/root/.ssh:ro` (read-only GitHub deploy key `id_ed25519` plus `known_hosts`, no ssh config file) so plugins can be cloned over ssh://. It lives in an untracked override rather than `docker-compose.yml` because it is specific to this deployment and keeps upstream syncs clean. `python-runner` and `coder` must stay off `household-db`.
 
 ## Architecture reference
 
@@ -106,8 +108,8 @@ both linting and formatting with good TypeScript ESM support).
 - Add `console.log` statements to trace code flow at a high level. Not every line, but
   enough to follow what's happening in the logs: tool invocations, external API calls,
   key decision points, and results (or at least their size/shape).
-- Use the `[solonbot]` prefix for all log lines (e.g.,
-  `console.log("[solonbot] web_search called:", query)`).
+- Use the `[stavrobot]` prefix for all log lines (e.g.,
+  `console.log("[stavrobot] web_search called:", query)`).
 - Use `console.error` for errors and `console.warn` for warnings.
 
 ### Error handling

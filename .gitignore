@@ -12,3 +12,4 @@ public/
 content/
 static/
 .tickets/
+docker-compose.override.yml

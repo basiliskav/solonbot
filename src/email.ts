@@ -43,12 +43,31 @@ export async function handleEmailWebhook(payload: EmailWebhookPayload): Promise<
   const from = payload.from.toLowerCase();
   const raw = payload.raw;
 
-  log.info("[solonbot] Email webhook received from:", from);
+  log.info("[stavrobot] Email webhook received from:", from);
 
   const parsed = await simpleParser(raw);
 
   const subject = parsed.subject ?? "";
   const bodyText = parsed.text ?? (parsed.html !== undefined && parsed.html !== false ? "" : "");
+
+  const formattedMessage =
+    subject !== ""
+      ? `Subject: ${subject}\n\n${bodyText}`
+      : bodyText;
+
+  // The allowlist is checked after parsing but before any attachment is saved. Parsing
+  // has to come first because the display name recorded for a rejected sender is read
+  // from the parsed headers. Saving must come after because the webhook is reachable by
+  // anyone who knows its secret, and attachments from senders that are dropped here
+  // would otherwise sit in the uploads directory until its retention period expires.
+  if (!isInAllowlist("email", from)) {
+    const fromDisplayName = parsed.from?.value[0]?.name;
+    const senderLabel =
+      fromDisplayName !== undefined && fromDisplayName.trim() !== "" ? fromDisplayName : undefined;
+    recordRejectedSender("email", from, senderLabel);
+    log.info("[stavrobot] Email from disallowed address:", from);
+    return;
+  }
 
   const attachments: FileAttachment[] = [];
   for (const attachment of parsed.attachments) {
@@ -56,7 +75,7 @@ export async function handleEmailWebhook(payload: EmailWebhookPayload): Promise<
     const mimeType = attachment.contentType;
     const content = attachment.content;
 
-    log.info("[solonbot] Saving email attachment:", filename, "mimeType:", mimeType);
+    log.info("[stavrobot] Saving email attachment:", filename, "mimeType:", mimeType);
     const { storedPath } = await saveAttachment(content, filename, mimeType);
     attachments.push({
       storedPath,
@@ -66,21 +85,7 @@ export async function handleEmailWebhook(payload: EmailWebhookPayload): Promise<
     });
   }
 
-  const formattedMessage =
-    subject !== ""
-      ? `Subject: ${subject}\n\n${bodyText}`
-      : bodyText;
-
-  if (!isInAllowlist("email", from)) {
-    const fromDisplayName = parsed.from?.value[0]?.name;
-    const senderLabel =
-      fromDisplayName !== undefined && fromDisplayName.trim() !== "" ? fromDisplayName : undefined;
-    recordRejectedSender("email", from, senderLabel);
-    log.info("[solonbot] Email from disallowed address:", from);
-    return;
-  }
-
-  log.info("[solonbot] Enqueueing email message from:", from);
+  log.info("[stavrobot] Enqueueing email message from:", from);
   void enqueueMessage(
     formattedMessage,
     "email",
@@ -96,7 +101,7 @@ export function handleEmailWebhookRequest(
 ): void {
   const authHeader = request.headers["authorization"];
   if (authHeader === undefined || authHeader !== `Bearer ${config.webhookSecret}`) {
-    log.info("[solonbot] Email webhook rejected: invalid or missing Authorization header");
+    log.info("[stavrobot] Email webhook rejected: invalid or missing Authorization header");
     response.writeHead(401, { "Content-Type": "application/json" });
     response.end(JSON.stringify({ error: "Unauthorized" }));
     return;
@@ -126,7 +131,7 @@ export function handleEmailWebhookRequest(
       response.end(JSON.stringify({ ok: true }));
 
       void handleEmailWebhook(parsedBody).catch((error: unknown) => {
-        log.error("[solonbot] Error processing email webhook:", error);
+        log.error("[stavrobot] Error processing email webhook:", error);
       });
     } catch (error) {
       if (error instanceof Error && error.message === "Request body too large") {
@@ -136,7 +141,7 @@ export function handleEmailWebhookRequest(
         }
         return;
       }
-      log.error("[solonbot] Error handling email webhook request:", error);
+      log.error("[stavrobot] Error handling email webhook request:", error);
       if (!response.headersSent) {
         const errorMessage = error instanceof Error ? error.message : String(error);
         response.writeHead(500, { "Content-Type": "application/json" });

@@ -1,7 +1,8 @@
 import fs from "fs";
 import pg from "pg";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import { loadPostgresConfig, OWNER_CHANNELS } from "./config.js";
+import { loadPostgresConfig } from "./config.js";
+import { CHANNEL_BEHAVIOUR, CHANNEL_NAMES } from "./channels.js";
 import { encodeToToon } from "./toon.js";
 import type { OwnerConfig } from "./config.js";
 import { log } from "./log.js";
@@ -9,11 +10,11 @@ import { matchesEmailEntry } from "./allowlist.js";
 
 export async function connectDatabase(): Promise<pg.Pool> {
   const config = loadPostgresConfig();
-  if (config.password === "solonbot") {
+  if (config.password === "stavrobot") {
     // Postgres only applies POSTGRES_PASSWORD when it initialises an empty data
     // directory, so pointing an existing deployment at a new password is not enough.
     console.warn(
-      `[solonbot] Postgres is using the default password. Set POSTGRES_PASSWORD to a strong value, and run the SQL statement ALTER USER "${config.user.replaceAll("\"", "\"\"")}" WITH PASSWORD '<new password>'; on any existing database, because POSTGRES_PASSWORD only takes effect when the data directory is first initialised.`,
+      `[stavrobot] Postgres is using the default password. Set POSTGRES_PASSWORD to a strong value, and run the SQL statement ALTER USER "${config.user.replaceAll("\"", "\"\"")}" WITH PASSWORD '<new password>'; on any existing database, because POSTGRES_PASSWORD only takes effect when the data directory is first initialised.`,
     );
   }
   const pool = new pg.Pool({
@@ -68,7 +69,7 @@ export async function seedOwner(pool: pg.Pool, ownerConfig: OwnerConfig): Promis
      RETURNING id`,
   );
   const seededMainAgentId = agentResult.rows[0].id;
-  log.info(`[solonbot] Main agent seeded: id=${seededMainAgentId}`);
+  log.info(`[stavrobot] Main agent seeded: id=${seededMainAgentId}`);
 
   // Explicit ids do not advance the SERIAL sequence, so without this the first
   // subagent insert would draw id 1 from the sequence and fail with a duplicate key.
@@ -85,7 +86,7 @@ export async function seedOwner(pool: pg.Pool, ownerConfig: OwnerConfig): Promis
     "UPDATE compactions SET agent_id = $1 WHERE agent_id IS NULL",
     [seededMainAgentId],
   );
-  log.info(`[solonbot] Backfilled ${messagesResult.rowCount ?? 0} message(s) and ${compactionsResult.rowCount ?? 0} compaction(s) to main agent`);
+  log.info(`[stavrobot] Backfilled ${messagesResult.rowCount ?? 0} message(s) and ${compactionsResult.rowCount ?? 0} compaction(s) to main agent`);
 
   // Use a select-then-insert/update pattern because the partial unique index on
   // owner=true cannot be used as an ON CONFLICT target in standard SQL.
@@ -100,19 +101,22 @@ export async function seedOwner(pool: pg.Pool, ownerConfig: OwnerConfig): Promis
       "UPDATE interlocutors SET display_name = $1, agent_id = $2 WHERE id = $3",
       [ownerConfig.name, seededMainAgentId, ownerId],
     );
-    log.info(`[solonbot] Owner interlocutor updated: id=${ownerId}, name=${ownerConfig.name}`);
+    log.info(`[stavrobot] Owner interlocutor updated: id=${ownerId}, name=${ownerConfig.name}`);
   } else {
     const result = await pool.query<{ id: number }>(
       "INSERT INTO interlocutors (display_name, owner, agent_id) VALUES ($1, true, $2) RETURNING id",
       [ownerConfig.name, seededMainAgentId],
     );
     ownerId = result.rows[0].id;
-    log.info(`[solonbot] Owner interlocutor created: id=${ownerId}, name=${ownerConfig.name}`);
+    log.info(`[stavrobot] Owner interlocutor created: id=${ownerId}, name=${ownerConfig.name}`);
   }
 
   // Upsert each configured identity for the owner.
   const identities: Array<{ service: string; identifier: string }> = [];
-  for (const channel of OWNER_CHANNELS) {
+  for (const channel of CHANNEL_NAMES) {
+    if (!CHANNEL_BEHAVIOUR[channel].ownerIdentityInConfig) {
+      continue;
+    }
     const value = ownerConfig[channel];
     if (value !== undefined) {
       const identifier = channel === "email" ? value.toLowerCase() : value;
@@ -130,7 +134,7 @@ export async function seedOwner(pool: pg.Pool, ownerConfig: OwnerConfig): Promis
        DO UPDATE SET interlocutor_id = $1`,
       [ownerId, identity.service, identity.identifier],
     );
-    log.info(`[solonbot] Owner identity upserted: service=${identity.service}, identifier=${identity.identifier}`);
+    log.info(`[stavrobot] Owner identity upserted: service=${identity.service}, identifier=${identity.identifier}`);
   }
 
   ownerInterlocutorId = ownerId;
@@ -190,7 +194,7 @@ export async function createAgent(
     [name, systemPrompt, allowedTools, allowedPlugins],
   );
   const newId = result.rows[0].id;
-  log.info(`[solonbot] Agent created: id=${newId}, name=${name}`);
+  log.info(`[stavrobot] Agent created: id=${newId}, name=${name}`);
   return newId;
 }
 
@@ -229,7 +233,7 @@ export async function updateAgent(
     `UPDATE agents SET ${setClauses.join(", ")} WHERE id = $${paramIndex}`,
     values,
   );
-  log.info(`[solonbot] Agent updated: id=${agentId}`);
+  log.info(`[stavrobot] Agent updated: id=${agentId}`);
 }
 
 export async function listAgents(pool: pg.Pool): Promise<Agent[]> {
@@ -548,7 +552,7 @@ export async function seedCronEntries(pool: pg.Pool): Promise<void> {
       promptText = fs.readFileSync(entry.promptFile, "utf-8").trimEnd();
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-        log.warn(`[solonbot] ${entry.promptFile} not found, skipping cron seed for ${entry.marker}.`);
+        log.warn(`[stavrobot] ${entry.promptFile} not found, skipping cron seed for ${entry.marker}.`);
         continue;
       }
       throw error;
@@ -569,19 +573,19 @@ export async function seedCronEntries(pool: pg.Pool): Promise<void> {
         "INSERT INTO cron_entries (agent_id, cron_expression, note) VALUES ($1, $2, $3)",
         [getMainAgentId(), entry.cronExpression, note],
       );
-      log.info(`[solonbot] Cron entry created for ${entry.marker}.`);
+      log.info(`[stavrobot] Cron entry created for ${entry.marker}.`);
     } else {
       const row = existing.rows[0];
       if (row.note.startsWith(manualFreezePrefix)) {
-        log.info(`[solonbot] Cron entry for ${entry.marker} is manually frozen, skipping update.`);
+        log.info(`[stavrobot] Cron entry for ${entry.marker} is manually frozen, skipping update.`);
       } else if (row.note !== note) {
         await pool.query(
           "UPDATE cron_entries SET note = $1 WHERE id = $2 AND agent_id = $3",
           [note, row.id, getMainAgentId()],
         );
-        log.info(`[solonbot] Cron entry updated for ${entry.marker}.`);
+        log.info(`[stavrobot] Cron entry updated for ${entry.marker}.`);
       } else {
-        log.info(`[solonbot] Cron entry for ${entry.marker} is up to date.`);
+        log.info(`[stavrobot] Cron entry for ${entry.marker} is up to date.`);
       }
     }
   }

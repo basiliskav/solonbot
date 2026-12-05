@@ -11,28 +11,21 @@ import { sendWhatsappTextMessage } from "./whatsapp-api.js";
 import type { FileAttachment } from "./uploads.js";
 import { getMainAgentId, isOwnerIdentity, resolveInterlocutor, loadAgent } from "./database.js";
 import { log } from "./log.js";
+import { getChannel, toChannelName } from "./channels.js";
 import { shouldForwardSubagentFinalText } from "./subagent-report.js";
+import { startTypingIndicator } from "./typing.js";
 
 export { NOTHING_TO_REPORT } from "./subagent-report.js";
 
 export const MAX_RETRIES = 3;
 const RETRY_DELAY_MS = 30_000;
 
-// Sources that require allowlist + interlocutor lookup before routing.
-// All other external sources route directly to the main agent.
-const GATED_SOURCES: string[] = ["signal", "telegram", "whatsapp", "email"];
-
-// Channels where the owner interacts in real-time. Used to decide whether an
-// incoming message while the agent is busy should steer the running turn
-// instead of being queued behind it.
-const INTERACTIVE_SOURCES: string[] = ["signal", "telegram", "whatsapp", "email"];
-
 function isInteractiveOwnerMessage(source: string | undefined, sender: string | undefined): boolean {
   if (source === undefined) {
     // CLI calls have no source and are always from the owner.
     return true;
   }
-  return INTERACTIVE_SOURCES.includes(source) && sender !== undefined && isOwnerIdentity(source, sender);
+  return getChannel(source)?.ownerMessagesSteer === true && sender !== undefined && isOwnerIdentity(source, sender);
 }
 
 // Whether the message currently being processed belongs to the owner's
@@ -170,8 +163,22 @@ async function resolveTargetAgent(
   }
 
   // External messages require both source and sender. Drop if either is missing.
-  if (source === undefined || sender === undefined) {
+  if (source === undefined) {
     return null;
+  }
+  // The OpenAI-compatible API has no per-device identity, so it never has a
+  // sender. It is the one source allowed through without one.
+  if (sender === undefined) {
+    if (source !== "openai-api") {
+      return null;
+    }
+    return {
+      agentId: mainAgentId,
+      senderIdentityId: undefined,
+      senderAgentId: undefined,
+      senderLabel: source,
+      isMainAgent: true,
+    };
   }
 
   // If the sender matches the owner's configured identities, route to main agent
@@ -188,7 +195,7 @@ async function resolveTargetAgent(
 
   // Non-gated external sources (e.g. pendant) route directly to the main agent
   // without allowlist or interlocutor checks.
-  if (!GATED_SOURCES.includes(source)) {
+  if (getChannel(source)?.gated !== true) {
     return {
       agentId: mainAgentId,
       senderIdentityId: undefined,
@@ -201,8 +208,14 @@ async function resolveTargetAgent(
   // Hard gate: sender must be in the allowlist. Owner messages bypass this
   // check above, and internal sources are handled earlier in this function.
   if (!isInAllowlist(source, sender)) {
-    recordRejectedSender(source, sender, senderLabel);
-    log.info(`[solonbot] Dropping message from sender not in allowlist: source=${source}, sender=${sender}`);
+    // The rejected-sender list is a view of people who tried to message this
+    // bot, so a peer bot is never added to it. The bot route handler refuses
+    // an unlisted peer before anything reaches the queue; this covers a
+    // "bot" source passed in through POST /chat.
+    if (source !== "bot") {
+      recordRejectedSender(source, sender, senderLabel);
+    }
+    log.info(`[stavrobot] Dropping message from sender not in allowlist: source=${source}, sender=${sender}`);
     return null;
   }
 
@@ -213,14 +226,10 @@ async function resolveTargetAgent(
   }
 
   // Mentions-only is a cost-saving measure, not a security boundary, so it sits
-  // next to the interlocutor lookup rather than in the allowlist. Only Signal and
-  // Telegram can report that a message addresses the bot; on any other source
-  // the flag would drop every message, so it has no effect there.
-  if (
-    interlocutor.mentionsOnly &&
-    (source === "signal" || source === "telegram") &&
-    addressedToBot !== true
-  ) {
+  // next to the interlocutor lookup rather than in the allowlist. The gate only
+  // applies to channels that report that a message addresses the bot; on any
+  // other source the flag would drop every message, so it has no effect there.
+  if (interlocutor.mentionsOnly && getChannel(source)?.reportsMentions === true && addressedToBot !== true) {
     return { dropReason: "mentions_only" };
   }
 
@@ -265,24 +274,50 @@ async function sendErrorToSource(
   config: Config,
   message: string,
 ): Promise<void> {
-  if (source === "signal" && sender !== undefined) {
-    try {
-      await sendSignalMessage(sender, message);
-    } catch (sendError) {
-      log.error(`[solonbot] Failed to send Signal error notification: ${sendError instanceof Error ? sendError.message : String(sendError)}`);
-    }
-  } else if (source === "telegram" && sender !== undefined) {
-    try {
-      await sendTelegramMessage(config.telegram!.botToken, sender, message);
-    } catch (sendError) {
-      log.error(`[solonbot] Failed to send Telegram error notification: ${sendError instanceof Error ? sendError.message : String(sendError)}`);
-    }
-  } else if (source === "whatsapp" && sender !== undefined) {
-    try {
-      await sendWhatsappTextMessage(sender, message);
-    } catch (sendError) {
-      log.error(`[solonbot] Failed to send WhatsApp error notification: ${sendError instanceof Error ? sendError.message : String(sendError)}`);
-    }
+  // A source that is not a channel in the table, or a missing sender, sends
+  // nothing.
+  const channelName = toChannelName(source);
+  if (channelName === undefined || sender === undefined) {
+    return;
+  }
+  switch (channelName) {
+    case "signal":
+      try {
+        await sendSignalMessage(sender, message);
+      } catch (sendError) {
+        log.error(`[stavrobot] Failed to send Signal error notification: ${sendError instanceof Error ? sendError.message : String(sendError)}`);
+      }
+      break;
+    case "telegram":
+      try {
+        await sendTelegramMessage(config.telegram!.botToken, sender, message);
+      } catch (sendError) {
+        log.error(`[stavrobot] Failed to send Telegram error notification: ${sendError instanceof Error ? sendError.message : String(sendError)}`);
+      }
+      break;
+    case "whatsapp":
+      try {
+        await sendWhatsappTextMessage(sender, message);
+      } catch (sendError) {
+        log.error(`[stavrobot] Failed to send WhatsApp error notification: ${sendError instanceof Error ? sendError.message : String(sendError)}`);
+      }
+      break;
+    case "email":
+      // No notice. Email has never been sent an error notification, and this
+      // switch only preserves that; adding one means writing a transport here.
+      break;
+    case "bot":
+      // No notice. The text can start a reply loop between two bots and can
+      // leak internal details to another owner's bot.
+      break;
+    default:
+      // Compile-time only: this line fails to compile when a channel is added
+      // to the table without a case above. TypeScript does not narrow a
+      // switched value after cases that break, so the check has to be a case of
+      // its own. It is deliberately not a throw: this function runs inside
+      // the catch block of processQueue, and a throw here would end the queue
+      // loop with `processing` still true, so the queue would never run again.
+      channelName satisfies never;
   }
 }
 
@@ -295,10 +330,10 @@ function forwardSubagentFinalMessage(routing: RoutingResult, response: string): 
     return;
   }
   if (!shouldForwardSubagentFinalText(response)) {
-    log.info(`[solonbot] Subagent ${routing.agentId} has nothing to report, not forwarding.`);
+    log.info(`[stavrobot] Subagent ${routing.agentId} has nothing to report, not forwarding.`);
     return;
   }
-  log.info(`[solonbot] Forwarding subagent ${routing.agentId} final message to main agent.`);
+  log.info(`[stavrobot] Forwarding subagent ${routing.agentId} final message to main agent.`);
   void enqueueMessage(response.trim(), "agent", String(routing.agentId), undefined, getMainAgentId());
 }
 
@@ -310,30 +345,39 @@ async function processQueue(): Promise<void> {
     try {
       const routing = await resolveTargetAgent(queuePool!, entry.source, entry.sender, entry.targetAgentId, entry.senderLabel, entry.addressedToBot);
       if (routing === null) {
-        log.warn(`[solonbot] Dropping message: could not resolve target agent. source=${entry.source}, sender=${entry.sender}`);
+        log.warn(`[stavrobot] Dropping message: could not resolve target agent. source=${entry.source}, sender=${entry.sender}`);
         entry.resolve("");
         continue;
       }
       if ("dropReason" in routing) {
         // Deliberately quiet and text-free: a busy mentions-only group would
         // otherwise flood the log with message previews and warnings.
-        log.info(`[solonbot] Dropping message from mentions-only interlocutor: source=${entry.source}, sender=${entry.sender}`);
+        log.info(`[stavrobot] Dropping message from mentions-only interlocutor: source=${entry.source}, sender=${entry.sender}`);
         entry.resolve("");
         continue;
       }
       // Logged after routing so messages dropped above never print their text.
       const preview = (entry.message ?? "").slice(0, 200);
-      log.info(`[solonbot] message in: ${entry.source} - ${entry.sender} - ${preview}`);
-      const response = await handlePrompt(queueAgent!, queuePool!, entry.message, queueConfig!, routing, entry.source, entry.attachments, entry.retries > 0, entry.participant);
+      log.info(`[stavrobot] message in: ${entry.source} - ${entry.sender} - ${preview}`);
+      // The indicator is stopped in a finally around the attempt rather than in
+      // the outer catch, so it is cleared before the 30 s retry sleep instead of
+      // staying on for the whole backoff.
+      const stopTyping = startTypingIndicator(entry.source, entry.sender, queueConfig!, entry.participant, entry.addressedToBot);
+      let response: string;
+      try {
+        response = await handlePrompt(queueAgent!, queuePool!, entry.message, queueConfig!, routing, entry.source, entry.attachments, entry.retries > 0, entry.participant);
+      } finally {
+        stopTyping();
+      }
       forwardSubagentFinalMessage(routing, response);
       entry.resolve(response);
     } catch (error) {
       const errorMessage = error instanceof Error ? error.message : String(error);
       if (error instanceof AbortError) {
-        log.info("[solonbot] Agent was aborted, resolving cleanly.");
+        log.info("[stavrobot] Agent was aborted, resolving cleanly.");
         entry.resolve("Aborted.");
       } else if (error instanceof AuthError) {
-        log.error(`[solonbot] Auth failure, not retrying: ${errorMessage}`);
+        log.error(`[stavrobot] Auth failure, not retrying: ${errorMessage}`);
         const loginMessage = `Authentication required. Visit ${queueConfig!.publicHostname}/login to log in.`;
         await sendErrorToSource(entry.source, entry.sender, queueConfig!, loginMessage);
         entry.resolve(loginMessage);
@@ -344,35 +388,35 @@ async function processQueue(): Promise<void> {
         // 401 is handled the same as the plain 401 branch below: invalidate the
         // stale credentials and prompt re-login, without retrying.
         if (errorMessage.includes("401 ")) {
-          log.error(`[solonbot] Auth failure (401) after progress was persisted, not retrying: ${errorMessage}`);
+          log.error(`[stavrobot] Auth failure (401) after progress was persisted, not retrying: ${errorMessage}`);
           invalidateCredentials(queueConfig!);
           const loginMessage = `Authentication required. Visit ${queueConfig!.publicHostname}/login to log in.`;
           await sendErrorToSource(entry.source, entry.sender, queueConfig!, loginMessage);
           entry.resolve(loginMessage);
         } else {
-          log.error(`[solonbot] Turn failed after progress was persisted, not retrying: ${errorMessage}`);
+          log.error(`[stavrobot] Turn failed after progress was persisted, not retrying: ${errorMessage}`);
           const userMessage = `Something went wrong: ${parseProviderErrorMessage(errorMessage)}`;
           await sendErrorToSource(entry.source, entry.sender, queueConfig!, userMessage);
           entry.resolve(userMessage);
         }
       } else if (errorMessage.includes("401 ")) {
-        log.error(`[solonbot] Auth failure (401), not retrying: ${errorMessage}`);
+        log.error(`[stavrobot] Auth failure (401), not retrying: ${errorMessage}`);
         invalidateCredentials(queueConfig!);
         const loginMessage = `Authentication required. Visit ${queueConfig!.publicHostname}/login to log in.`;
         await sendErrorToSource(entry.source, entry.sender, queueConfig!, loginMessage);
         entry.resolve(loginMessage);
       } else if (errorMessage.includes("400 {")) {
-        log.error(`[solonbot] Non-retryable API error (400 client error), not retrying: ${errorMessage}`);
+        log.error(`[stavrobot] Non-retryable API error (400 client error), not retrying: ${errorMessage}`);
         const userMessage = `Something went wrong: ${parseProviderErrorMessage(errorMessage)}`;
         await sendErrorToSource(entry.source, entry.sender, queueConfig!, userMessage);
         entry.resolve(userMessage);
       } else if (entry.retries < MAX_RETRIES) {
         const attempt = entry.retries + 1;
-        log.info(`[solonbot] Message failed (attempt ${attempt}/${MAX_RETRIES + 1}), retrying in ${RETRY_DELAY_MS / 1000}s: ${errorMessage}`);
+        log.info(`[stavrobot] Message failed (attempt ${attempt}/${MAX_RETRIES + 1}), retrying in ${RETRY_DELAY_MS / 1000}s: ${errorMessage}`);
         await sleep(RETRY_DELAY_MS);
         queue.push({ ...entry, retries: attempt });
       } else {
-        log.error(`[solonbot] Message failed after ${MAX_RETRIES + 1} attempts, giving up: ${errorMessage}`);
+        log.error(`[stavrobot] Message failed after ${MAX_RETRIES + 1} attempts, giving up: ${errorMessage}`);
         const userMessage = `Something went wrong: ${parseProviderErrorMessage(errorMessage)}`;
         await sendErrorToSource(entry.source, entry.sender, queueConfig!, userMessage);
         entry.resolve(userMessage);
@@ -407,15 +451,19 @@ export function enqueueMessage(
       (participant !== undefined && source !== undefined && isOwnerIdentity(source, participant.id)));
   if (isOwnerStop) {
     if (processing) {
-      log.info("[solonbot] /stop received, aborting running agent.");
+      log.info("[stavrobot] /stop received, aborting running agent.");
       queueAgent!.abort();
     } else {
-      log.info("[solonbot] /stop received but agent is idle, no-op.");
+      log.info("[stavrobot] /stop received but agent is idle, no-op.");
     }
     return Promise.resolve("Aborted.");
   }
 
-  if (processing && message !== undefined && isCurrentEntryOwnerConversation() && isInteractiveOwnerMessage(source, sender)) {
+  // A steered message carries text only, so a message with attachments must take
+  // the queue path, where handlePrompt receives the attachments, instead of being
+  // injected into the running turn and losing its files.
+  const hasAttachments = attachments !== undefined && attachments.length > 0;
+  if (processing && message !== undefined && !hasAttachments && isCurrentEntryOwnerConversation() && isInteractiveOwnerMessage(source, sender)) {
     const formatted = formatUserMessage(message, source, "owner");
     const agentMessage: AgentMessage = {
       role: "user",
@@ -423,7 +471,7 @@ export function enqueueMessage(
       timestamp: Date.now(),
     };
     queueAgent!.steer(agentMessage);
-    log.info(`[solonbot] Steering agent with message from ${source ?? "cli"}.`);
+    log.info(`[stavrobot] Steering agent with message from ${source ?? "cli"}.`);
     return Promise.resolve("Message received, steering the current request.");
   }
 

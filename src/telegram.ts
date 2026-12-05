@@ -311,7 +311,7 @@ function sleep(milliseconds: number): Promise<void> {
 }
 
 async function deleteTelegramWebhook(config: TelegramConfig, fetchFunction: FetchFunction): Promise<void> {
-  log.info("[solonbot] Deleting Telegram webhook to enable long polling.");
+  log.info("[stavrobot] Deleting Telegram webhook to enable long polling.");
 
   const response = await fetchFunction(
     `https://api.telegram.org/bot${config.botToken}/deleteWebhook`,
@@ -328,11 +328,11 @@ async function deleteTelegramWebhook(config: TelegramConfig, fetchFunction: Fetc
     throw new Error(`Failed to delete Telegram webhook: ${result.description ?? "unknown error"}`);
   }
 
-  log.info("[solonbot] Telegram webhook deleted; starting long polling.");
+  log.info("[stavrobot] Telegram webhook deleted; starting long polling.");
 }
 
 async function getTelegramBotInfo(config: TelegramConfig, fetchFunction: FetchFunction): Promise<TelegramBotInfo> {
-  log.info("[solonbot] Fetching Telegram bot identity.");
+  log.info("[stavrobot] Fetching Telegram bot identity.");
 
   const response = await fetchFunction(`https://api.telegram.org/bot${config.botToken}/getMe`);
   const result = await response.json() as GetMeResponse;
@@ -344,7 +344,7 @@ async function getTelegramBotInfo(config: TelegramConfig, fetchFunction: FetchFu
     throw new Error("Telegram getMe returned no username.");
   }
 
-  log.info(`[solonbot] Telegram bot identity: @${result.result.username} (${result.result.id}).`);
+  log.info(`[stavrobot] Telegram bot identity: @${result.result.username} (${result.result.id}).`);
   return { id: result.result.id, username: result.result.username };
 }
 
@@ -389,9 +389,9 @@ export async function runTelegramPollingLoop(
 
       if (!result.ok) {
         if (result.error_code === 409) {
-          log.error("[solonbot] Telegram polling conflict (409): another instance is polling getUpdates, or a webhook is still set. Stop the other instance or delete the webhook.");
+          log.error("[stavrobot] Telegram polling conflict (409): another instance is polling getUpdates, or a webhook is still set. Stop the other instance or delete the webhook.");
         } else {
-          log.error(`[solonbot] Telegram getUpdates failed${result.error_code !== undefined ? ` (${result.error_code})` : ""}: ${result.description ?? "unknown error"}`);
+          log.error(`[stavrobot] Telegram getUpdates failed${result.error_code !== undefined ? ` (${result.error_code})` : ""}: ${result.description ?? "unknown error"}`);
         }
         await sleepFunction(TELEGRAM_POLL_ERROR_RETRY_MILLISECONDS);
         continue;
@@ -412,14 +412,14 @@ export async function runTelegramPollingLoop(
       const errorMessage = error instanceof Error ? error.message : String(error);
       const cause = error instanceof Error ? error.cause : undefined;
       const causeCode = cause instanceof Error && "code" in cause ? String(cause.code) : undefined;
-      log.error(`[solonbot] Telegram polling error: ${errorMessage}${causeCode !== undefined ? ` (${causeCode})` : ""}, retrying in ${TELEGRAM_POLL_ERROR_RETRY_MILLISECONDS / 1000}s`);
+      log.error(`[stavrobot] Telegram polling error: ${errorMessage}${causeCode !== undefined ? ` (${causeCode})` : ""}, retrying in ${TELEGRAM_POLL_ERROR_RETRY_MILLISECONDS / 1000}s`);
       await sleepFunction(TELEGRAM_POLL_ERROR_RETRY_MILLISECONDS);
     }
   }
 }
 
 async function downloadTelegramFile(config: TelegramConfig, fileId: string): Promise<Buffer> {
-  log.debug("[solonbot] Fetching Telegram file info for file_id:", fileId);
+  log.debug("[stavrobot] Fetching Telegram file info for file_id:", fileId);
 
   const fileInfoResponse = await fetch(
     `https://api.telegram.org/bot${config.botToken}/getFile?file_id=${encodeURIComponent(fileId)}`
@@ -431,7 +431,7 @@ async function downloadTelegramFile(config: TelegramConfig, fileId: string): Pro
   }
 
   const filePath = fileInfo.result.file_path;
-  log.debug("[solonbot] Downloading Telegram file:", filePath);
+  log.debug("[stavrobot] Downloading Telegram file:", filePath);
 
   const fileResponse = await fetch(
     `https://api.telegram.org/file/bot${config.botToken}/${filePath}`
@@ -439,7 +439,7 @@ async function downloadTelegramFile(config: TelegramConfig, fileId: string): Pro
   const arrayBuffer = await fileResponse.arrayBuffer();
   const buffer = Buffer.from(arrayBuffer);
 
-  log.debug("[solonbot] Downloaded file, size (bytes):", arrayBuffer.byteLength);
+  log.debug("[stavrobot] Downloaded file, size (bytes):", arrayBuffer.byteLength);
   return buffer;
 }
 
@@ -515,20 +515,20 @@ export async function handleTelegramUpdate(
   bot: TelegramBotInfo
 ): Promise<void> {
   if (!isTelegramUpdate(body)) {
-    log.debug("[solonbot] Telegram update is not an object, ignoring.");
+    log.debug("[stavrobot] Telegram update is not an object, ignoring.");
     return;
   }
 
   const update = body as TelegramUpdate;
 
   if (update.message === undefined) {
-    log.debug("[solonbot] Telegram update has no message, ignoring.");
+    log.debug("[stavrobot] Telegram update has no message, ignoring.");
     return;
   }
 
   const rawMessage = update.message as unknown;
   if (!isTelegramMessage(rawMessage)) {
-    log.debug("[solonbot] Telegram message missing chat.id, ignoring.");
+    log.debug("[stavrobot] Telegram message missing chat.id, ignoring.");
     return;
   }
 
@@ -545,11 +545,11 @@ export async function handleTelegramUpdate(
   const senderLabel = isGroupChat ? message.chat.title ?? String(chatId) : fromName;
 
   const updateType = message.voice || message.audio ? "voice" : message.photo ? "photo" : message.document ? "document" : message.text ? "text" : "unknown";
-  log.debug(`[solonbot] [debug] Update accepted: chatId=${chatId}, type=${updateType}`);
+  log.debug(`[stavrobot] [debug] Update accepted: chatId=${chatId}, type=${updateType}`);
 
   if (!isInAllowlist("telegram", String(chatId))) {
     recordRejectedSender("telegram", String(chatId), senderLabel);
-    log.info("[solonbot] Telegram message from disallowed chat ID:", chatId);
+    log.info("[stavrobot] Telegram message from disallowed chat ID:", chatId);
     return;
   }
 
@@ -573,9 +573,11 @@ export async function handleTelegramUpdate(
 
   const replyQuote = isReply ? buildReplyQuote(replyTo, bot.id) : undefined;
   const messageText = formattedText ?? formattedCaption;
-  // A reply with no text of its own must stay textless: steering carries text only, so a
-  // quote-only text would make an attachment-only owner message lose its file. Commands
-  // are matched on the trimmed text, so a quote in front would turn "/stop" into a prompt.
+  // A reply with no text of its own stays textless, so the quote never becomes the whole
+  // message. This used to protect attachments from steering, which carries text only; the
+  // queue now never steers a message with attachments, so that reason no longer applies.
+  // Commands are matched on the trimmed text, so a quote in front would turn "/stop" into
+  // a prompt.
   const shouldQuote =
     replyQuote !== undefined && messageText !== undefined && !messageText.trimStart().startsWith("/");
   const agentText = shouldQuote ? `${replyQuote}\n${messageText}` : messageText;
@@ -586,7 +588,7 @@ export async function handleTelegramUpdate(
     const fileId = voiceOrAudio.file_id;
     // Telegram voice notes are always OGG Opus; fall back to that if mime_type is absent.
     const mimeType = voiceOrAudio.mime_type ?? "audio/ogg";
-    log.debug("[solonbot] Telegram voice/audio message from chat:", chatId, "mimeType:", mimeType);
+    log.debug("[stavrobot] Telegram voice/audio message from chat:", chatId, "mimeType:", mimeType);
     // Fire-and-forget: Telegram requires a fast 200 response, so we don't await.
     void downloadTelegramFile(config, fileId).then(async (buffer) => {
       const filename = `voice-${fileId}.ogg`;
@@ -599,7 +601,7 @@ export async function handleTelegramUpdate(
       };
       void enqueueMessage(agentText, "telegram", String(chatId), [attachment], undefined, participant, senderLabel, addressedToBot);
     }).catch((error: unknown) => {
-      log.error("[solonbot] Error downloading Telegram voice/audio:", error);
+      log.error("[stavrobot] Error downloading Telegram voice/audio:", error);
     });
     return;
   }
@@ -608,7 +610,7 @@ export async function handleTelegramUpdate(
     // Pick the last element, which Telegram guarantees is the highest resolution.
     const photo = message.photo[message.photo.length - 1];
     const fileId = photo.file_id;
-    log.debug("[solonbot] Telegram photo message from chat:", chatId, "file_id:", fileId);
+    log.debug("[stavrobot] Telegram photo message from chat:", chatId, "file_id:", fileId);
     // Fire-and-forget: Telegram requires a fast 200 response, so we don't await.
     void downloadTelegramFile(config, fileId).then(async (buffer) => {
       const filename = `photo-${fileId}.jpg`;
@@ -622,7 +624,7 @@ export async function handleTelegramUpdate(
       };
       void enqueueMessage(agentText, "telegram", String(chatId), [attachment], undefined, participant, senderLabel, addressedToBot);
     }).catch((error: unknown) => {
-      log.error("[solonbot] Error downloading Telegram photo:", error);
+      log.error("[stavrobot] Error downloading Telegram photo:", error);
     });
     return;
   }
@@ -632,7 +634,7 @@ export async function handleTelegramUpdate(
     const fileId = document.file_id;
     const mimeType = document.mime_type ?? "application/octet-stream";
     const filename = document.file_name ?? `document-${fileId}`;
-    log.debug("[solonbot] Telegram document message from chat:", chatId, "file_id:", fileId, "mimeType:", mimeType);
+    log.debug("[stavrobot] Telegram document message from chat:", chatId, "file_id:", fileId, "mimeType:", mimeType);
     // Fire-and-forget: Telegram requires a fast 200 response, so we don't await.
     void downloadTelegramFile(config, fileId).then(async (buffer) => {
       const { storedPath } = await saveAttachment(buffer, filename, mimeType);
@@ -644,17 +646,17 @@ export async function handleTelegramUpdate(
       };
       void enqueueMessage(agentText, "telegram", String(chatId), [attachment], undefined, participant, senderLabel, addressedToBot);
     }).catch((error: unknown) => {
-      log.error("[solonbot] Error downloading Telegram document:", error);
+      log.error("[stavrobot] Error downloading Telegram document:", error);
     });
     return;
   }
 
   if (formattedText !== undefined) {
-    log.debug("[solonbot] Telegram text message from chat:", chatId);
+    log.debug("[stavrobot] Telegram text message from chat:", chatId);
     // Fire-and-forget: Telegram requires a fast 200 response, so we don't await.
     void enqueueMessage(agentText, "telegram", String(chatId), undefined, undefined, participant, senderLabel, addressedToBot);
     return;
   }
 
-  log.debug("[solonbot] Telegram message has no supported content, ignoring.");
+  log.debug("[stavrobot] Telegram message has no supported content, ignoring.");
 }

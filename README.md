@@ -1,4 +1,4 @@
-> **Solonbot** is a fork of [Stavrobot](https://github.com/skorokithakis/stavrobot), maintained at [basiliskav/solonbot](https://github.com/basiliskav/solonbot). It is periodically synced with upstream. The rest of this README is upstream's documentation and refers to the project as Stavrobot.
+> **Solonbot** is a fork of [Stavrobot](https://github.com/skorokithakis/stavrobot), maintained at [basiliskav/solonbot](https://github.com/basiliskav/solonbot). It is periodically synced with upstream. The rest of this README is upstream's documentation and refers to the project as Stavrobot. In Solonbot, `POSTGRES_PASSWORD` is required and `docker compose` refuses to start without it. Existing deployments must set it to their current database password, since changing the env var does not change the password of an existing database.
 
 # Stavrobot
 
@@ -14,7 +14,9 @@ It has all the nice features of an AI assistant, but focuses on sandboxing, isol
 - **Light.** Doesn't run one container per component. Plugins all run in a single container, separated by Unix permissions.
 - **Use any model you want.** Local, OpenRouter, Anthropic/OpenAI. Whatever [Pi](https://pi.dev) supports, the bot can use.
 - **Signal/Telegram/WhatsApp/Email integration.** Two-way messaging, with formatting, attachments, etc.
+- **Bot-to-bot messaging.** Two Stavrobot instances can exchange text messages over HTTPS, so your bot can talk to someone else's bot on your behalf.
 - **Pebble Index integration.** Ring recordings can be queued directly for the agent.
+- **OpenAI-compatible API.** Any Chat Completions client, such as the Even Realities glasses, can talk to the bot.
 - **Three-tier knowledge.** Remembers everything without blowing out its context.  Intelligently and transparently retrieves data from its memory.
 - **Low token usage.** Various optimizations have been made to be light on token usage. It even uses [TOON](https://github.com/toon-format/toon) internally.
 - **Plugins.** Install plugins and extend Stavrobot's capabilities by just giving it a git repo URL. Plugins are isolated from each other — each runs as a dedicated system user with no access to other plugins' files or configuration.
@@ -45,6 +47,8 @@ That's it. Message your bot on Telegram and it will respond. See the detailed se
 2. Fill in API keys and settings. The example file has comments explaining each section.
 3. At minimum, set `authFile` (or `apiKey`) and `publicHostname`. Everything else is optional.
 4. Copy `env.example` to `.env` and set your timezone (`TZ`). Postgres credentials and other environment settings can also be overridden there. **Always set `POSTGRES_PASSWORD` to something secure** — the default is a weak placeholder and should not be used in production.
+
+Prompt cache retention is set with the top-level `cacheRetention` key: `"short"` (the default) or `"long"`. On Anthropic, short is a 5-minute cache and long is a 1-hour cache. The long cache costs more to write (2x base input, versus 1.25x for short) but reads cost 0.1x either way. It pays off when gaps between messages are often 5 to 60 minutes, and costs more when they are mostly over an hour. Each model response logs a `Model usage` line with `cacheRead` and `cacheWrite`, so you can compare the two settings. The key also applies to other providers where pi-ai supports it (for example, `long` is 1h on Bedrock and 24h on OpenAI), with their own durations and prices.
 
 ### Config editor
 
@@ -144,6 +148,27 @@ include `recordedAt` (epoch milliseconds) and `client`, and can include a `trans
 and an `audio/mp4` `audio` file. Audio recordings are queued for the agent as `.m4a`
 attachments.
 
+### OpenAI-compatible API
+
+Apps that speak the OpenAI Chat Completions API can talk to Stavrobot. All they
+need is a base URL, an API key, and a model name. The first such client is the
+Even Realities G2 glasses, through the custom agent in the Even App.
+
+1. Add an `[openaiApi]` section with a `token` to `config.toml` (see
+   `config.example.toml`) and restart the app.
+2. In the client, set the base URL to `<publicHostname>/v1`, the API key to the
+   token, and the model to any name.
+
+Only the last `user` message in each request reaches the bot, because the bot
+keeps its own conversation history. Streaming is not supported. A request waits
+for the bot's whole turn, which can take a while when it uses tools, so allow
+long timeouts in any reverse proxy in front of the app. See
+[OpenAI-compatible API](#openai-compatible-api-1) for the details.
+
+The token gives full access to the main agent and all of its tools, and it is
+sent on every request. Use an HTTPS URL for the base URL, or a private network
+such as Tailscale, and never a plain `http://` address over the internet.
+
 ### Running
 
 ```bash
@@ -153,7 +178,9 @@ docker compose up --build
 The API is available at `http://localhost:10567/chat`. See [HTTP API](#http-api) for the
 full list of endpoints.
 
-**Note:** Docker Compose only exposes the app on `localhost:10567`. To make it accessible externally, set up a reverse proxy (e.g. Nginx, Caddy) pointing to `localhost:10567`. This is required for Signal webhooks and for the `publicHostname` setting, which is used for links the bot sends (login, pages). Telegram needs no publicly reachable endpoint or webhook because the app long-polls it. You can also expose the port directly, but this is not recommended as traffic will be unencrypted.
+**Note:** By default, Docker Compose publishes the app on `localhost:10567` only, so it is not reachable from other machines. To make it accessible externally, set up a reverse proxy (e.g. Nginx, Caddy) pointing to `localhost:10567`. This is required for Signal webhooks and for the `publicHostname` setting, which is used for links the bot sends (login, pages). Telegram needs no publicly reachable endpoint or webhook because the app long-polls it.
+
+To expose the app directly instead, set `STAVROBOT_BIND_ADDRESS` in `.env` to `0.0.0.0` or a LAN IP. The app then listens on port 10567 of that address. This is not recommended outside a trusted network: traffic sent directly to this port is unencrypted HTTP, and the only protection is HTTP Basic authentication, which sends the password in a form anyone on the network path can read.
 
 ### Without Docker
 
@@ -189,7 +216,7 @@ Request body is a JSON object (maximum 25 MB) with these fields. At least one of
 | `message` | string | The text to send to the agent. |
 | `async` | boolean | Optional. Set to the literal `true` to receive `202` with `{"accepted":true}` after submission instead of waiting for the reply. Omit it or set it to `false` to wait normally. Other values are rejected. |
 | `source` | string | The channel the message came from. Controls routing (see below) and is shown to the agent alongside the message. Omit it for direct calls; the agent then sees `cli`. |
-| `sender` | string | Who sent the message within that channel: an E.164 phone number for `signal` and `whatsapp`, a chat ID for `telegram`, an email address for `email`. For a group chat this is the group ID. Shown to the agent. |
+| `sender` | string | Who sent the message within that channel: an E.164 phone number for `signal` and `whatsapp`, a chat ID for `telegram`, an email address for `email`, a host name for `bot`. For a group chat this is the group ID. Shown to the agent. |
 | `participant` | object | Optional. `{ "id": "...", "name": "..." }` for the individual who sent a group message. Added to the agent's view as a `Participant` line and marked `[owner]` when `id` matches one of your identities. Ignored if malformed. |
 | `senderLabel` | string | Optional. A human-readable platform label for the sender (e.g. a group name). Used to annotate dropped senders in the "Recently rejected" list on `/settings`. |
 | `files` | array | Files sent inline. Each entry is `{ "data": "<base64>", "filename": "...", "mimeType": "..." }`. Files larger than 10 MB after decoding are skipped with a warning in the logs. Use this from outside the app container. |
@@ -200,10 +227,11 @@ Routing by `source`:
 - Absent, or one of `cli`, `cron`, `coder`, `upload`, or `plugin:<name>`: goes to the
   main agent as a message from you. Separately, the scheduler enqueues fired cron entries
   directly to the entry's current owner agent.
-- `signal`, `telegram`, `whatsapp`, `email`: `sender` is required. If it matches one of
+- `signal`, `telegram`, `whatsapp`, `email`, `bot`: `sender` is required. If it matches one of
   your identities in `[owner]`, the message goes to the main agent. Otherwise the sender
   must be in the allowlist and be assigned to an agent as an interlocutor; if not, the
-  message is dropped.
+  message is dropped. A `bot` sender is the host name of the other Stavrobot, and `[owner]`
+  never holds an identity for it, so it is always an interlocutor.
 - Anything else: goes to the main agent with the source name shown to the agent. No
   allowlist check.
 
@@ -262,6 +290,30 @@ Body is `multipart/form-data` with a `file` part (maximum 10 MB) and an optional
 Response: `200` with `{"message": "File uploaded successfully", "filename": "<stored name>"}`.
 Errors: `400` if the `file` part is missing, `413` if the file exceeds 10 MB.
 
+### OpenAI-compatible API
+
+These two routes are **public** and are authenticated with
+`Authorization: Bearer <[openaiApi].token>` instead of Basic auth. A missing or
+wrong token returns `401`. When the `[openaiApi]` section is absent from
+`config.toml`, both routes return `404`.
+
+- `GET /v1/models` returns
+  `{"object":"list","data":[{"id":"stavrobot","object":"model"}]}`.
+- `POST /v1/chat/completions` takes a Chat Completions request body (maximum
+  1 MB) and returns a non-streaming `chat.completion` response. The `model` of
+  the response is the `model` from the request, or `stavrobot` when omitted.
+
+For `POST /v1/chat/completions`, the `content` of the last message with role
+`user` may be a string or an array of content parts. Its text parts are joined
+with newlines and sent to the main agent as source `openai-api` with no sender,
+so the agent sees `Sender: openai-api`. Earlier messages in the request are
+ignored. The agent's reply becomes `choices[0].message.content`.
+
+Errors on this route use the OpenAI error shape,
+`{"error": {"message": "...", "type": "invalid_request_error"}}`: `400` for
+invalid JSON, `"stream": true`, or a request whose last user message has no
+text; `413` above 1 MB.
+
 ### Webhooks
 
 These accept inbound messages from external services. Each has its own authentication.
@@ -275,6 +327,24 @@ These accept inbound messages from external services. Each has its own authentic
   `recordedAt` (epoch milliseconds), `client`, and at least one of a `transcription` text
   field or an `audio` file part (`audio/mp4`, maximum 25 MB). Responds `200 {"ok": true}`
   immediately and queues the recording for the agent in the background.
+
+### Bot messages
+
+These two routes are **public** and carry messages between two Stavrobot instances. The
+other instance is called the peer. `POST /bot/message` answers `404` unless
+`publicHostname` is an `https` URL. See [Talking to other bots](#talking-to-other-bots) for the setup, and
+`ARCHITECTURE.md` for the full protocol.
+
+- `POST /bot/message` (**public**). A peer sends `{"from": "<its host name>", "to":
+  "<your host name>", "token": "<random string>", "message": "<text>"}`. Your bot checks
+  that `from` is in the `bot` allowlist, then proves that the sender really runs at that
+  host by calling it back at `POST /bot/verify`. On success it answers
+  `202 {"accepted": true}` and queues the text for the agent. The reply is never sent back
+  to the peer; the agent answers with its own message if one is needed.
+- `POST /bot/verify` (**public**). Called by a peer that received a message from your bot,
+  with `{"token": "<token from that message>", "to": "<host name it was sent to>", "digest":
+  "<sha256 of the message>"}`. Answers `200 {"valid": true}` only for a token your bot
+  sent moments ago, for that `to` and that text. Anything else is `404`.
 
 ### Pages
 
@@ -311,9 +381,11 @@ These proxy to the plugin runner. Bodies are JSON.
 - `GET /api/settings/plugins/list`: all installed plugins.
 - `GET /api/settings/plugins/<name>/detail`: one plugin's manifest.
 - `GET /api/settings/plugins/<name>/config`: the plugin's configuration **without its
-  values**. Returns `{ "schema", "set" }`, where `schema` maps each key to its description
-  and whether it is required, and `set` maps each key to whether a value is stored. The
-  values themselves are never sent to the browser.
+  secret values**. Returns `{ "schema", "set", "values" }`. `schema` maps each key to
+  its description, whether it is required, and its resolved `type` (`secret`, `text`,
+  `boolean`, `number`, or `select`; selects also include `options`). `set` maps each key
+  to whether a value is stored. `values` contains saved values only for non-secret
+  types; secret values are never sent to the browser.
 - `POST /api/settings/plugins/install`: body `{ "url": "<git url>" }`.
 - `POST /api/settings/plugins/add-mcp`: body `{ "name", "description", "server" }`; adds an
   MCP server as a plugin. `server` is the spec object described below.
@@ -328,11 +400,16 @@ These proxy to the plugin runner. Bodies are JSON.
 
 - `GET /api/settings/allowlist`: returns `{ "allowlist", "ownerIdentities" }`. The
   allowlist has `signal`, `whatsapp`, `email` (arrays of strings), `telegram` (array of
-  integers), and `notes` (object mapping an entry to a free-text label).
-- `PUT /api/settings/allowlist`: body is the same `allowlist` shape. All four arrays are
+  integers), `bot` (array of strings: the host names of other Stavrobot
+  instances), and `notes` (object mapping an entry to a free-text label).
+- `PUT /api/settings/allowlist`: body is the same `allowlist` shape. All five arrays are
   required; `notes` is optional. Phone numbers must be E.164, Telegram entries must be
-  integers, and `"*"` in any list allows everyone on that channel. Your own identities from
-  `[owner]` are always added back if omitted. Returns the saved allowlist.
+  integers, and `"*"` in any list except `bot` allows everyone on that channel. A `bot`
+  entry is a host name with an optional port (for example `bot.example.com` or
+  `bot.example.com:8443`); it is matched exactly, so it must be written as a bare
+  lower-case host name, without a scheme, a path, user info or `"*"`. Your own
+  identities from `[owner]` are always added back if omitted. Returns the saved
+  allowlist.
 
 ### Login and Signal captcha
 
@@ -348,7 +425,9 @@ These proxy to the plugin runner. Bodies are JSON.
 
 `GET /` (chat), `/login`, `/explorer`, `/settings` (the Settings screen), `/settings/config`,
 `/settings/plugins`, `/settings/allowlist`, and `/signal/captcha` serve the HTML pages that
-use the endpoints above. `/plugins` redirects to `/settings/plugins`.
+use the endpoints above. `/plugins` redirects to `/settings/plugins`. The web chat on the
+overview page accepts file attachments (picked, pasted, or dropped onto the chat), with a
+10 MB limit per file and an 18 MB limit per message.
 
 All pages share a shell (`src/shell.ts`) and a single stylesheet, served at
 `GET /assets/sb.css`, with self-hosted IBM Plex fonts under `GET /assets/fonts/`. Both
@@ -414,6 +493,41 @@ A typical flow: you add your friend's phone number to the allowlist via `/settin
 then tell the bot "find a time for dinner with Alex next week". The bot creates a contact
 record for Alex, spins up a subagent, messages Alex on Signal, goes back and forth to
 find a date, and reports the result to you.
+
+## Talking to other bots
+
+Two Stavrobot instances can talk to each other directly. Each owner tells their own bot what
+the other one is for, and the two agents then exchange text messages over HTTPS. As with
+people, your bot puts a subagent on the conversation, so the other bot does not talk to
+your main agent. A peer reaches the main agent only if you explicitly ask for its contact
+to be assigned there.
+
+To set it up:
+
+1. **Meet the requirements.** `publicHostname` must be an `https` URL on both bots, and
+   each bot must be reachable from the other at that host name. Without this, the bot
+   refuses to send and the other side cannot deliver.
+2. **Add the other host name on both sides.** Each owner opens `/settings/allowlist`, picks
+   **Bot**, and adds the host name of the other bot (for example `bot.example.com`). The bot
+   cannot message a host that is not on this list.
+3. **Tell your bot what the peer is for.** For example: "Talk to Alice's bot at
+   `bot.example.com` and agree on a time for our meeting." Your bot creates a contact for that
+   host, assigns a subagent to it, and sends the first message. The owner of the other bot
+   does the same on their side.
+
+If the other side has no contact for your bot yet, the send fails with a clear error and
+nothing is delivered. Ask the other owner to tell their bot about yours, then try again.
+Your bot also cannot answer until it has a contact for the peer, so step 3 is needed on
+both sides before a conversation can start.
+
+Limits:
+
+- Text only. No files or attachments.
+- At most 30 messages per hour from one bot to the other.
+- No retries. If a message is refused or the other bot cannot be reached, the agent sees
+  the error and decides what to do next.
+- No delivery confirmation. A successful send means that the other bot accepted the
+  message for processing, not that its agent read it or acted on it.
 
 ## Group chats
 
@@ -483,6 +597,11 @@ The server spec is JSON in one of two shapes:
 
 - Local server: `{"command": "npx", "args": ["-y", "@example/mcp-server"], "env": {"API_KEY": "..."}}`
 - Remote server: `{"url": "https://example.com/mcp", "headers": {"Authorization": "Bearer ..."}}`
+
+The Add plugin dialog on the Plugins page has a Local (command) and a Remote (URL) form
+that builds either shape from separate fields: arguments, environment variables (one
+`KEY=value` per line), and headers (one `Name: value` per line). A JSON tab accepts the
+raw spec for anything the forms do not cover.
 
 `env` and `headers` often hold secrets. They are stored in the plugin's `config.json` and
 are never shown to the agent again. If the first connection fails, the plugin is still

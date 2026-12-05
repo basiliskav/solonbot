@@ -6,7 +6,7 @@ import { internalFetch } from "./internal-fetch.js";
 const LOGO_SVG =
   '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="7" width="16" height="12" rx="3"></rect><path d="M12 7V4"></path><circle cx="9" cy="13" r="1" fill="currentColor"></circle><circle cx="15" cy="13" r="1" fill="currentColor"></circle></svg>';
 
-const BRAND_HTML = `<div class="sb-brand sb-auth-brand"><div class="sb-logo">${LOGO_SVG}</div>Solonbot</div>`;
+const BRAND_HTML = `<div class="sb-brand sb-auth-brand"><div class="sb-logo">${LOGO_SVG}</div>Stavrobot</div>`;
 
 const EXTERNAL_ICON =
   '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"></path></svg>';
@@ -143,7 +143,7 @@ function buildCaptchaPageHtml(): string {
 }
 
 export function serveSignalCaptchaPage(response: http.ServerResponse): void {
-  log.debug("[solonbot] serveSignalCaptchaPage: serving captcha page");
+  log.debug("[stavrobot] serveSignalCaptchaPage: serving captcha page");
   response.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
   response.end(buildCaptchaPageHtml());
 }
@@ -180,7 +180,7 @@ export async function handleSignalCaptchaSubmit(
     return;
   }
 
-  log.debug("[solonbot] handleSignalCaptchaSubmit: proxying captcha to signal-bridge");
+  log.debug("[stavrobot] handleSignalCaptchaSubmit: proxying captcha to signal-bridge");
 
   const bridgeResponse = await internalFetch("http://signal-bridge:8081/challenge", {
     method: "POST",
@@ -189,7 +189,7 @@ export async function handleSignalCaptchaSubmit(
   });
 
   const bridgeText = await bridgeResponse.text();
-  log.debug("[solonbot] handleSignalCaptchaSubmit: bridge response status:", bridgeResponse.status);
+  log.debug("[stavrobot] handleSignalCaptchaSubmit: bridge response status:", bridgeResponse.status);
 
   response.writeHead(bridgeResponse.status, { "Content-Type": "application/json" });
   // Forward the bridge response body as-is if it is valid JSON, otherwise wrap it.

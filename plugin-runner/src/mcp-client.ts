@@ -11,6 +11,7 @@ import {
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 
 import { getPluginUserIds } from "./plugin-user.js";
+import { readPluginConfig } from "./plugin-config.js";
 import { buildScriptEnv, TOOL_TIMEOUT_MS } from "./script-runner.js";
 import type { CallToolResult, Tool, Transport } from "@modelcontextprotocol/client";
 import type { ToolManifest, ToolParamSchema } from "./bundle-registry.js";
@@ -292,20 +293,14 @@ export function translateCallToolResult(result: CallToolResult): TranslatedToolR
 
 function readServerSpec(pluginName: string): McpServerSpec {
   const configPath = path.join(PLUGINS_DIR, pluginName, "config.json");
-  const content = fs.readFileSync(configPath, "utf-8");
-  let config: unknown;
-  try {
-    config = JSON.parse(content) as unknown;
-  } catch {
-    // The JSON.parse message quotes part of config.json, which can contain secrets.
+  // The helper reports a missing file, a symlink, and a file that is not a JSON
+  // object the same way. The parse message is still not used, because it can
+  // quote part of config.json, which can contain secrets.
+  const record = readPluginConfig(configPath);
+  if (record === null) {
     throw new Error(`Plugin "${pluginName}" has an invalid config.json`);
   }
 
-  if (typeof config !== "object" || config === null || Array.isArray(config)) {
-    throw new Error(`Plugin "${pluginName}" has an invalid config.json`);
-  }
-
-  const record = config as Record<string, unknown>;
   if (!("server" in record)) {
     throw new Error(`Plugin "${pluginName}" has no 'server' key in config.json`);
   }
@@ -390,7 +385,7 @@ async function closeClient(pluginName: string, client: Client): Promise<void> {
     await client.close();
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    console.warn(`[solonbot-plugin-runner] Error closing MCP client for "${pluginName}": ${message}`);
+    console.warn(`[stavrobot-plugin-runner] Error closing MCP client for "${pluginName}": ${message}`);
   }
 }
 
@@ -412,7 +407,7 @@ async function closeTransport(pluginName: string, transport: Transport): Promise
     await transport.close();
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    console.warn(`[solonbot-plugin-runner] Error closing MCP transport for "${pluginName}": ${message}`);
+    console.warn(`[stavrobot-plugin-runner] Error closing MCP transport for "${pluginName}": ${message}`);
   }
 }
 
@@ -438,7 +433,7 @@ async function openConnection(pluginName: string, attemptId: number): Promise<Mc
   }
 
   const spec = readServerSpec(pluginName);
-  const client = new Client({ name: "solonbot-plugin-runner", version: "1.0.0" });
+  const client = new Client({ name: "stavrobot-plugin-runner", version: "1.0.0" });
   const transport = createTransport(pluginName, spec);
 
   // The entry only becomes connected once listTools has completed, so a
@@ -458,12 +453,12 @@ async function openConnection(pluginName: string, attemptId: number): Promise<Mc
     const current = connections.get(pluginName);
     if (current !== undefined && current.client === client) {
       current.connected = false;
-      console.log(`[solonbot-plugin-runner] MCP connection for "${pluginName}" closed`);
+      console.log(`[stavrobot-plugin-runner] MCP connection for "${pluginName}" closed`);
     }
   };
 
   transport.onerror = (error: Error): void => {
-    console.error(`[solonbot-plugin-runner] MCP transport error for "${pluginName}": ${error.message}`);
+    console.error(`[stavrobot-plugin-runner] MCP transport error for "${pluginName}": ${error.message}`);
   };
 
   try {
@@ -487,7 +482,7 @@ async function openConnection(pluginName: string, attemptId: number): Promise<Mc
   }
 
   console.log(
-    `[solonbot-plugin-runner] Connected MCP server for "${pluginName}" with ${entry.tools.length} tool(s)`
+    `[stavrobot-plugin-runner] Connected MCP server for "${pluginName}" with ${entry.tools.length} tool(s)`
   );
   return { tools: [...entry.tools], instructions: entry.instructions };
 }
@@ -562,7 +557,7 @@ export async function callTool(
     throw new Error(`MCP server for plugin "${pluginName}" is not connected`);
   }
 
-  console.log(`[solonbot-plugin-runner] Calling MCP tool: ${pluginName}/${toolName}`);
+  console.log(`[stavrobot-plugin-runner] Calling MCP tool: ${pluginName}/${toolName}`);
   try {
     return await entry.client.callTool(
       { name: toolName, arguments: args },
@@ -573,7 +568,7 @@ export async function callTool(
       entry.connected = false;
       const message = error instanceof Error ? error.message : String(error);
       console.warn(
-        `[solonbot-plugin-runner] MCP connection for "${pluginName}" dropped during tool call: ${message}`
+        `[stavrobot-plugin-runner] MCP connection for "${pluginName}" dropped during tool call: ${message}`
       );
     }
     throw error;
@@ -590,6 +585,6 @@ export async function disconnect(pluginName: string): Promise<void> {
     return;
   }
 
-  console.log(`[solonbot-plugin-runner] Disconnecting MCP server for "${pluginName}"`);
+  console.log(`[stavrobot-plugin-runner] Disconnecting MCP server for "${pluginName}"`);
   await closeEntry(pluginName, entry);
 }

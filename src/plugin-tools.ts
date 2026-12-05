@@ -144,7 +144,7 @@ Actions:
 - install: install a plugin from a git URL. Parameters: url (required).
 - update: update an installed plugin to the latest version from its git repository. Parameters: name (required).
 - remove: remove an installed plugin. Parameters: name (required).
-- configure: set configuration values for a plugin. The config keys must match what the plugin's manifest declares. Parameters: name (required), config (required, JSON string). When a plugin requires sensitive values (API keys, tokens, passwords), tell the user they can either configure them through the settings page at /settings/plugins or paste the values in the chat. Any secrets the user provides must be treated as secrets: only pass them to this configure action, and never store, refer to, or repeat them in any other context (emails, messages, summaries, etc.).
+- configure: set configuration values for a plugin. The config keys and value types must match what the plugin's manifest declares: send booleans as JSON booleans, numbers as JSON numbers, and select values as one of the declared options. Parameters: name (required), config (required, JSON string). When a plugin requires sensitive values (API keys, tokens, passwords), tell the user they can either configure them through the settings page at /settings/plugins or paste the values in the chat. Any secrets the user provides must be treated as secrets: only pass them to this configure action, and never store, refer to, or repeat them in any other context (emails, messages, summaries, etc.).
 - list: list all enabled plugins. No additional parameters.
 - show: show the permitted tools in a plugin, including their names, descriptions, and parameter schemas. Parameters: name (required).
 - create: create a new empty editable plugin. Parameters: name (required), plugin_description (required). Only available when the coder is configured.
@@ -461,7 +461,7 @@ async function resolveFileParameters(
       data: data.toString("base64"),
     };
     resolved[key] = transportedFile;
-    log.debug(`[solonbot] run_plugin_tool: resolved file parameter '${key}' for plugin '${plugin}', tool '${tool}'`);
+    log.debug(`[stavrobot] run_plugin_tool: resolved file parameter '${key}' for plugin '${plugin}', tool '${tool}'`);
   }
 
   return resolved;
@@ -529,7 +529,7 @@ async function runPluginToolOnce(
           await fs.writeFile(filePath, Buffer.from(file.data, "base64"));
           filesWritten.push(filePath);
         }
-        log.debug(`[solonbot] run_plugin_tool: saved ${validFiles.length} file(s) to ${pluginFilesDir}`);
+        log.debug(`[stavrobot] run_plugin_tool: saved ${validFiles.length} file(s) to ${pluginFilesDir}`);
       }
     }
   } catch {
@@ -593,7 +593,7 @@ export function createRunPluginToolTool(): AgentTool {
       if (isBundleManifest(manifest) && Array.isArray(manifest.permissions)) {
         const permissions = manifest.permissions as string[];
         if (permissions.length === 0) {
-          log.debug(`[solonbot] run_plugin_tool: rejected '${plugin}/${tool}' — plugin is disabled`);
+          log.debug(`[stavrobot] run_plugin_tool: rejected '${plugin}/${tool}' — plugin is disabled`);
           return toolSuccess(`Plugin '${plugin}' not found.`);
         }
         if (!permissions.includes("*") && !permissions.includes(tool)) {
@@ -607,7 +607,7 @@ export function createRunPluginToolTool(): AgentTool {
               ? ` Available tools: ${formatAvailableTools(availableTools)}`
               : "";
           const result = `Tool '${tool}' not found on plugin '${plugin}'.${availablePart}`;
-          log.debug(`[solonbot] run_plugin_tool: rejected '${plugin}/${tool}' — tool not in permissions list`);
+          log.debug(`[stavrobot] run_plugin_tool: rejected '${plugin}/${tool}' — tool not in permissions list`);
           return toolSuccess(result);
         }
       }
@@ -626,7 +626,7 @@ export function createRunPluginToolTool(): AgentTool {
         return toolSuccess(output);
       }
 
-      log.debug(`[solonbot] run_plugin_tool: running batch of ${parsedParameters.length} call(s) for '${plugin}/${tool}'`);
+      log.debug(`[stavrobot] run_plugin_tool: running batch of ${parsedParameters.length} call(s) for '${plugin}/${tool}'`);
       const sections: string[] = [];
       for (let index = 0; index < parsedParameters.length; index++) {
         const itemParameters = parsedParameters[index];
@@ -711,7 +711,7 @@ export function createRequestCodingTaskTool(): AgentTool {
       }
 
       const taskId = crypto.randomUUID();
-      log.debug("[solonbot] request_coding_task submitting: taskId", taskId, "plugin:", plugin, "message:", message);
+      log.debug("[stavrobot] request_coding_task submitting: taskId", taskId, "plugin:", plugin, "message:", message);
       try {
         await internalFetch(`${CLAUDE_CODE_BASE_URL}/code`, {
           method: "POST",

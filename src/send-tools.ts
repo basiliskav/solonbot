@@ -4,6 +4,7 @@ import pg from "pg";
 import { Type } from "@earendil-works/pi-ai";
 import type { AgentTool, AgentToolResult } from "@earendil-works/pi-agent-core";
 import type { Config } from "./config.js";
+import { CHANNEL_BEHAVIOUR } from "./channels.js";
 import { isInAllowlist } from "./allowlist.js";
 import { resolveRecipient, resolveInterlocutorByName, getMainAgentId } from "./database.js";
 import { convertMarkdownToTelegramHtml } from "./telegram.js";
@@ -12,6 +13,7 @@ import { sendTelegramMessage } from "./telegram-api.js";
 import { internalFetch } from "./internal-fetch.js";
 import { getWhatsappSocket, e164ToJid, sendWhatsappTextMessage } from "./whatsapp-api.js";
 import { sendEmail } from "./email-api.js";
+import { getOwnBotHost, sendBotMessage } from "./bot.js";
 import { TEMP_ATTACHMENTS_DIR } from "./temp-dir.js";
 import { log } from "./log.js";
 import { toolError, toolSuccess } from "./tool-result.js";
@@ -49,7 +51,7 @@ async function resolveOutboundRecipient(
   }
   if (resolved !== null && "disabled" in resolved) {
     const errorMessage = `Error: Interlocutor "${resolved.displayName}" is disabled.`;
-    log.warn(`[solonbot] ${toolName} rejected:`, errorMessage);
+    log.warn(`[stavrobot] ${toolName} rejected:`, errorMessage);
     return toolError(errorMessage);
   }
 
@@ -58,7 +60,7 @@ async function resolveOutboundRecipient(
   const interlocutor = await resolveInterlocutorByName(pool, recipientInput);
   if (interlocutor !== null) {
     const errorMessage = `Error: interlocutor '${recipientInput}' has no ${serviceLabel} identity. Use manage_interlocutors to add one.`;
-    log.warn(`[solonbot] ${toolName} rejected:`, errorMessage);
+    log.warn(`[stavrobot] ${toolName} rejected:`, errorMessage);
     return toolError(errorMessage);
   }
 
@@ -70,7 +72,7 @@ async function resolveOutboundRecipient(
   );
   if (identityCheck.rows.length === 0) {
     const errorMessage = `Error: unknown recipient '${recipientInput}'. No interlocutor found with that display name or ${rawIdLabel}.`;
-    log.warn(`[solonbot] ${toolName} rejected:`, errorMessage);
+    log.warn(`[stavrobot] ${toolName} rejected:`, errorMessage);
     return toolError(errorMessage);
   }
 
@@ -102,7 +104,7 @@ async function checkSubagentRecipientScope(
   const assignedIdentifiers = result.rows.map((row) => normalize(row.identifier));
   if (!assignedIdentifiers.includes(normalize(recipient))) {
     const errorMessage = `You can only message your assigned interlocutor. If you need to message someone else, ask the main agent (agent ${getMainAgentId()}) in your final response.`;
-    log.warn(`[solonbot] ${toolName} rejected: subagent ${currentAgentId} attempted to message '${recipient}' on ${serviceKey}, not in assigned identifiers`);
+    log.warn(`[stavrobot] ${toolName} rejected: subagent ${currentAgentId} attempted to message '${recipient}' on ${serviceKey}, not in assigned identifiers`);
     return toolError(errorMessage);
   }
 
@@ -137,8 +139,9 @@ export async function readAndConsumeAttachment(
 }
 
 export function createSendSignalMessageTool(pool: pg.Pool, config: Config): AgentTool {
+  const toolName = CHANNEL_BEHAVIOUR.signal.sendToolName;
   return {
-    name: "send_signal_message",
+    name: toolName,
     label: "Send Signal message",
     description: "Send a message via Signal to a display name, phone number, UUID, or group ID. Can send text, a file attachment (from manage_files or a plugin tool), or both.",
     parameters: Type.Object({
@@ -164,13 +167,13 @@ export function createSendSignalMessageTool(pool: pg.Pool, config: Config): Agen
         return toolError("Error: at least one of message or attachmentPath must be provided.");
       }
 
-      const resolution = await resolveOutboundRecipient(pool, recipientInput, "signal", "Signal", "phone number", "send_signal_message");
+      const resolution = await resolveOutboundRecipient(pool, recipientInput, "signal", "Signal", "phone number", toolName);
       if ("content" in resolution) {
         return resolution;
       }
       const recipient = resolution.recipient;
 
-      const scopeError = await checkSubagentRecipientScope(pool, recipient, "signal", "send_signal_message");
+      const scopeError = await checkSubagentRecipientScope(pool, recipient, "signal", toolName);
       if (scopeError !== null) {
         return scopeError;
       }
@@ -178,12 +181,12 @@ export function createSendSignalMessageTool(pool: pg.Pool, config: Config): Agen
       // Hard gate: recipient must be in the allowlist.
       if (!isInAllowlist("signal", recipient)) {
         const errorMessage = `Error: recipient '${recipient}' is not in the Signal allowlist.`;
-        log.warn("[solonbot] send_signal_message rejected:", errorMessage);
+        log.warn("[stavrobot] send_signal_message rejected:", errorMessage);
         return toolError(errorMessage);
       }
 
       const signalPreview = (message ?? "").slice(0, 200);
-      log.info(`[solonbot] message out: signal - ${recipient} - ${signalPreview}`);
+      log.info(`[stavrobot] message out: signal - ${recipient} - ${signalPreview}`);
 
       if (attachmentPath !== undefined) {
         const attachment = await readAndConsumeAttachment(attachmentPath);
@@ -212,7 +215,7 @@ export function createSendSignalMessageTool(pool: pg.Pool, config: Config): Agen
         const responseText = await response.text();
 
         if (response.status === 429) {
-          log.warn("[solonbot] send_signal_message rate limited by bridge (attachment path)");
+          log.warn("[stavrobot] send_signal_message rate limited by bridge (attachment path)");
           return toolError(signalRateLimitMessage(config.publicHostname));
         }
 
@@ -241,14 +244,14 @@ export function createSendSignalMessageTool(pool: pg.Pool, config: Config): Agen
           throw parseError;
         }
 
-        log.debug("[solonbot] send_signal_message bridge response status:", response.status);
+        log.debug("[stavrobot] send_signal_message bridge response status:", response.status);
 
         return toolSuccess("Message sent successfully.");
       }
 
       const sendResult = await sendSignalMessage(recipient, message as string);
       if (sendResult === "rate_limited") {
-        log.warn("[solonbot] send_signal_message rate limited by bridge (text-only path)");
+        log.warn("[stavrobot] send_signal_message rate limited by bridge (text-only path)");
         return toolError(signalRateLimitMessage(config.publicHostname));
       }
 
@@ -258,8 +261,9 @@ export function createSendSignalMessageTool(pool: pg.Pool, config: Config): Agen
 }
 
 export function createSendTelegramMessageTool(pool: pg.Pool, config: Config): AgentTool {
+  const toolName = CHANNEL_BEHAVIOUR.telegram.sendToolName;
   return {
-    name: "send_telegram_message",
+    name: toolName,
     label: "Send Telegram message",
     description: "Send a message via Telegram to a display name or chat ID. Can send text, a file attachment (image, audio, or any other file), or both.",
     parameters: Type.Object({
@@ -289,13 +293,13 @@ export function createSendTelegramMessageTool(pool: pg.Pool, config: Config): Ag
         return toolError("Error: Telegram is not configured.");
       }
 
-      const resolution = await resolveOutboundRecipient(pool, recipientInput, "telegram", "Telegram", "chat ID", "send_telegram_message");
+      const resolution = await resolveOutboundRecipient(pool, recipientInput, "telegram", "Telegram", "chat ID", toolName);
       if ("content" in resolution) {
         return resolution;
       }
       const recipient = resolution.recipient;
 
-      const scopeError = await checkSubagentRecipientScope(pool, recipient, "telegram", "send_telegram_message");
+      const scopeError = await checkSubagentRecipientScope(pool, recipient, "telegram", toolName);
       if (scopeError !== null) {
         return scopeError;
       }
@@ -303,14 +307,14 @@ export function createSendTelegramMessageTool(pool: pg.Pool, config: Config): Ag
       // Hard gate: recipient must be in the allowlist.
       if (!isInAllowlist("telegram", recipient)) {
         const errorMessage = `Error: recipient '${recipient}' is not in the Telegram allowlist.`;
-        log.warn("[solonbot] send_telegram_message rejected:", errorMessage);
+        log.warn("[stavrobot] send_telegram_message rejected:", errorMessage);
         return toolError(errorMessage);
       }
 
       const baseUrl = `https://api.telegram.org/bot${config.telegram.botToken}`;
 
       const telegramPreview = (message ?? "").slice(0, 200);
-      log.info(`[solonbot] message out: telegram - ${recipient} - ${telegramPreview}`);
+      log.info(`[stavrobot] message out: telegram - ${recipient} - ${telegramPreview}`);
 
       if (attachmentPath !== undefined) {
         const attachment = await readAndConsumeAttachment(attachmentPath);
@@ -335,7 +339,7 @@ export function createSendTelegramMessageTool(pool: pg.Pool, config: Config): Ag
           formFieldName = "document";
         }
 
-        log.debug("[solonbot] send_telegram_message attachment type detected:", { extension, apiMethod });
+        log.debug("[stavrobot] send_telegram_message attachment type detected:", { extension, apiMethod });
 
         const formData = new FormData();
         formData.append("chat_id", recipient);
@@ -356,11 +360,11 @@ export function createSendTelegramMessageTool(pool: pg.Pool, config: Config): Ag
           const errorBody = await response.json() as { description?: string };
           const description = errorBody.description ?? "unknown error";
           const errorMessage = `Error: Telegram API error ${response.status}: ${description}`;
-          log.error(`[solonbot] send_telegram_message ${apiMethod} error:`, errorMessage);
+          log.error(`[stavrobot] send_telegram_message ${apiMethod} error:`, errorMessage);
           return toolError(errorMessage);
         }
 
-        log.debug(`[solonbot] send_telegram_message ${apiMethod} response status:`, response.status);
+        log.debug(`[stavrobot] send_telegram_message ${apiMethod} response status:`, response.status);
         return toolSuccess("Message sent successfully.");
       }
 
@@ -370,7 +374,7 @@ export function createSendTelegramMessageTool(pool: pg.Pool, config: Config): Ag
         await sendTelegramMessage(config.telegram.botToken, recipient, htmlText);
       } catch (error) {
         const errorMessage = `Error: ${error instanceof Error ? error.message : String(error)}`;
-        log.error("[solonbot] send_telegram_message sendMessage error:", errorMessage);
+        log.error("[stavrobot] send_telegram_message sendMessage error:", errorMessage);
         return toolError(errorMessage);
       }
 
@@ -380,8 +384,9 @@ export function createSendTelegramMessageTool(pool: pg.Pool, config: Config): Ag
 }
 
 export function createSendWhatsappMessageTool(pool: pg.Pool, config: Config): AgentTool {
+  const toolName = CHANNEL_BEHAVIOUR.whatsapp.sendToolName;
   return {
-    name: "send_whatsapp_message",
+    name: toolName,
     label: "Send WhatsApp message",
     description: "Send a message via WhatsApp to a display name or phone number in E.164 format. Can send text, a file attachment (image, audio, video, or any other file), or both.",
     parameters: Type.Object({
@@ -407,13 +412,13 @@ export function createSendWhatsappMessageTool(pool: pg.Pool, config: Config): Ag
         return toolError("Error: at least one of message or attachmentPath must be provided.");
       }
 
-      const resolution = await resolveOutboundRecipient(pool, recipientInput, "whatsapp", "WhatsApp", "phone number", "send_whatsapp_message");
+      const resolution = await resolveOutboundRecipient(pool, recipientInput, "whatsapp", "WhatsApp", "phone number", toolName);
       if ("content" in resolution) {
         return resolution;
       }
       const recipient = resolution.recipient;
 
-      const scopeError = await checkSubagentRecipientScope(pool, recipient, "whatsapp", "send_whatsapp_message");
+      const scopeError = await checkSubagentRecipientScope(pool, recipient, "whatsapp", toolName);
       if (scopeError !== null) {
         return scopeError;
       }
@@ -421,12 +426,12 @@ export function createSendWhatsappMessageTool(pool: pg.Pool, config: Config): Ag
       // Hard gate: recipient must be in the allowlist.
       if (!isInAllowlist("whatsapp", recipient)) {
         const errorMessage = `Error: recipient '${recipient}' is not in the WhatsApp allowlist.`;
-        log.warn("[solonbot] send_whatsapp_message rejected:", errorMessage);
+        log.warn("[stavrobot] send_whatsapp_message rejected:", errorMessage);
         return toolError(errorMessage);
       }
 
       const whatsappPreview = (message ?? "").slice(0, 200);
-      log.info(`[solonbot] message out: whatsapp - ${recipient} - ${whatsappPreview}`);
+      log.info(`[stavrobot] message out: whatsapp - ${recipient} - ${whatsappPreview}`);
 
       if (attachmentPath !== undefined) {
         const validated = validateAttachmentPath(attachmentPath);
@@ -444,7 +449,7 @@ export function createSendWhatsappMessageTool(pool: pg.Pool, config: Config): Ag
         const audioExtensions = new Set([".mp3", ".ogg", ".oga", ".wav", ".m4a"]);
         const videoExtensions = new Set([".mp4", ".mov", ".avi", ".mkv"]);
 
-        log.debug("[solonbot] send_whatsapp_message attachment type detected:", { extension });
+        log.debug("[stavrobot] send_whatsapp_message attachment type detected:", { extension });
 
         const fileBuffer = await fs.readFile(validated.resolvedPath);
         const fileName = path.basename(validated.resolvedPath);
@@ -475,7 +480,7 @@ export function createSendWhatsappMessageTool(pool: pg.Pool, config: Config): Ag
           await socket.sendMessage(jid, { document: fileBuffer, fileName, mimetype });
         }
 
-        log.debug("[solonbot] send_whatsapp_message attachment sent successfully.");
+        log.debug("[stavrobot] send_whatsapp_message attachment sent successfully.");
         return toolSuccess("Message sent successfully.");
       }
 
@@ -487,8 +492,9 @@ export function createSendWhatsappMessageTool(pool: pg.Pool, config: Config): Ag
 }
 
 export function createSendEmailTool(pool: pg.Pool, config: Config): AgentTool {
+  const toolName = CHANNEL_BEHAVIOUR.email.sendToolName;
   return {
-    name: "send_email",
+    name: toolName,
     label: "Send email",
     description: "Send an email to a display name or email address. The body is plain text; a file attachment is optional.",
     parameters: Type.Object({
@@ -513,7 +519,7 @@ export function createSendEmailTool(pool: pg.Pool, config: Config): AgentTool {
       const message = raw.message.trim();
       const attachmentPath = raw.attachmentPath?.trim() || undefined;
 
-      const resolution = await resolveOutboundRecipient(pool, recipientInput, "email", "email", "email address", "send_email", (s) => s.toLowerCase());
+      const resolution = await resolveOutboundRecipient(pool, recipientInput, "email", "email", "email address", toolName, (s) => s.toLowerCase());
       if ("content" in resolution) {
         return resolution;
       }
@@ -522,7 +528,7 @@ export function createSendEmailTool(pool: pg.Pool, config: Config): AgentTool {
       // case-insensitive, and the allowlist stores them lowercased.
       const recipient = resolution.recipient.toLowerCase();
 
-      const scopeError = await checkSubagentRecipientScope(pool, recipient, "email", "send_email");
+      const scopeError = await checkSubagentRecipientScope(pool, recipient, "email", toolName);
       if (scopeError !== null) {
         return scopeError;
       }
@@ -530,12 +536,12 @@ export function createSendEmailTool(pool: pg.Pool, config: Config): AgentTool {
       // Hard gate: recipient must be in the allowlist.
       if (!isInAllowlist("email", recipient)) {
         const errorMessage = `Error: recipient '${recipient}' is not in the email allowlist.`;
-        log.warn("[solonbot] send_email rejected:", errorMessage);
+        log.warn("[stavrobot] send_email rejected:", errorMessage);
         return toolError(errorMessage);
       }
 
       const emailPreview = message.slice(0, 200);
-      log.info(`[solonbot] message out: email - ${recipient} - ${emailPreview}`);
+      log.info(`[stavrobot] message out: email - ${recipient} - ${emailPreview}`);
 
       if (attachmentPath !== undefined) {
         const validated = validateAttachmentPath(attachmentPath);
@@ -556,6 +562,93 @@ export function createSendEmailTool(pool: pg.Pool, config: Config): AgentTool {
       await sendEmail(recipient, subject, message);
 
       return toolSuccess("Email sent successfully.");
+    },
+  };
+}
+
+// One fixed text per error code of the bot wire contract. The peer's reply is
+// never shown to the agent: another owner's bot is an untrusted source, and its
+// text would otherwise reach the model as if it came from this tool. A Map
+// rather than an object keeps a code such as "constructor" from matching.
+const BOT_ERROR_TEXTS: ReadonlyMap<string, string> = new Map([
+  ["bad_request", "the peer rejected the message as malformed."],
+  ["not_allowed", "this bot is not in the peer's allowlist."],
+  ["verification_failed", "the peer could not verify this bot by call-back."],
+  ["rate_limited", "the peer is rate-limiting this bot; try again later."],
+  ["no_contact", "the peer has no contact record with an agent for this bot."],
+  ["internal_error", "the peer had an internal error; try again later."],
+]);
+
+export function createSendBotMessageTool(pool: pg.Pool, config: Config): AgentTool {
+  const toolName = CHANNEL_BEHAVIOUR.bot.sendToolName;
+  return {
+    name: toolName,
+    label: "Send bot message",
+    description: "Send a text message to another Stavrobot instance, by the display name of its contact or by its host name.",
+    parameters: Type.Object({
+      recipient: Type.String({ description: "Display name of the contact (e.g., \"Alice's bot\") or host name of the peer bot (e.g., \"bot.example.com\"). The host name must be in the bot allowlist." }),
+      message: Type.String({ description: "Text message to send." }),
+    }),
+    execute: async (
+      toolCallId: string,
+      params: unknown
+    ): Promise<AgentToolResult<{ message: string }>> => {
+      const raw = params as {
+        recipient: string;
+        message: string;
+      };
+
+      const recipientInput = raw.recipient;
+      const message = raw.message.trim();
+      if (message === "") {
+        return toolError("Error: message must not be empty.");
+      }
+
+      const resolution = await resolveOutboundRecipient(pool, recipientInput, "bot", "bot", "host name", toolName);
+      if ("content" in resolution) {
+        return resolution;
+      }
+      const recipient = resolution.recipient;
+
+      const scopeError = await checkSubagentRecipientScope(pool, recipient, "bot", toolName);
+      if (scopeError !== null) {
+        return scopeError;
+      }
+
+      // Hard gate: recipient must be in the allowlist.
+      if (!isInAllowlist("bot", recipient)) {
+        const errorMessage = `Error: recipient '${recipient}' is not in the bot allowlist.`;
+        log.warn(`[stavrobot] ${toolName} rejected:`, errorMessage);
+        return toolError(errorMessage);
+      }
+
+      const ownHost = getOwnBotHost(config);
+      if (ownHost === undefined) {
+        const errorMessage = "Error: bot messaging needs an https publicHostname, so this bot has no host name to send from.";
+        log.warn(`[stavrobot] ${toolName} rejected:`, errorMessage);
+        return toolError(errorMessage);
+      }
+
+      const botPreview = message.slice(0, 200);
+      log.info(`[stavrobot] message out: bot - ${recipient} - ${botPreview}`);
+
+      const outcome = await sendBotMessage(config, recipient, message);
+      switch (outcome.outcome) {
+        case "accepted":
+          return toolSuccess("Message sent successfully.");
+        case "unreachable":
+          return toolError(outcome.timedOut ? "Error: the peer did not answer in time." : "Error: the peer could not be reached.");
+        case "rejected": {
+          const knownText = outcome.code !== undefined ? BOT_ERROR_TEXTS.get(outcome.code) : undefined;
+          const errorMessage = knownText !== undefined
+            ? `Error: ${knownText}`
+            : `Error: the peer replied with status ${outcome.status}.`;
+          // Only a code from the contract is logged, so a peer cannot write
+          // arbitrary text into the log.
+          log.warn(`[stavrobot] ${toolName} rejected by peer: status ${outcome.status}, code ${knownText !== undefined ? outcome.code : "unknown"}`);
+          return toolError(errorMessage);
+        }
+      }
     },
   };
 }

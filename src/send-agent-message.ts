@@ -35,7 +35,7 @@ export function createSendAgentMessageTool(pool: pg.Pool, getCurrentAgentId: () 
       void enqueueMessage(message, "agent", String(senderAgentId), undefined, agentId);
 
       const resultMessage = `Message sent to agent ${agentId}.`;
-      log.info(`[solonbot] ${resultMessage}`);
+      log.info(`[stavrobot] ${resultMessage}`);
       return toolSuccess(resultMessage);
     },
   };

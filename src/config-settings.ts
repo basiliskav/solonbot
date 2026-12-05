@@ -22,11 +22,11 @@ export function handleGetConfigRequest(response: http.ServerResponse): void {
   try {
     const configPath = getConfigPath();
     const content = fs.readFileSync(configPath, "utf-8");
-    log.debug("[solonbot] handleGetConfigRequest: returning config content");
+    log.debug("[stavrobot] handleGetConfigRequest: returning config content");
     response.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
     response.end(JSON.stringify({ content }));
   } catch (error: unknown) {
-    log.error("[solonbot] handleGetConfigRequest: unable to read config", getErrorMessage(error));
+    log.error("[stavrobot] handleGetConfigRequest: unable to read config", getErrorMessage(error));
     response.writeHead(500, { "Content-Type": "application/json" });
     response.end(JSON.stringify({ error: "Unable to read config." }));
   }
@@ -72,13 +72,13 @@ export async function handlePutConfigRequest(
     fs.copyFileSync(configPath, `${configPath}.bak`);
     fs.writeFileSync(configPath, content, "utf-8");
   } catch (error: unknown) {
-    log.error("[solonbot] handlePutConfigRequest: unable to save config", getErrorMessage(error));
+    log.error("[stavrobot] handlePutConfigRequest: unable to save config", getErrorMessage(error));
     response.writeHead(500, { "Content-Type": "application/json" });
     response.end(JSON.stringify({ error: "Unable to save config." }));
     return;
   }
 
-  log.info("[solonbot] handlePutConfigRequest: config saved, restarting application");
+  log.info("[stavrobot] handlePutConfigRequest: config saved, restarting application");
   response.writeHead(200, { "Content-Type": "application/json" });
   response.end(JSON.stringify({}));
   setTimeout((): void => {

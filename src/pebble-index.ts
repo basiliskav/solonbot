@@ -8,10 +8,11 @@ import { log } from "./log.js";
 // The source is "pebble-index", named after the product rather than the company,
 // because Pebble may ship other devices that warrant their own source. It is a fixed
 // string rather than something read off the request (e.g. the User-Agent header)
-// because sources are compared exactly against the routing lists in queue.ts, so a
-// value that drifts between firmware releases would silently change routing and
-// fragment message history. Devices are told apart by the "client" field instead,
-// which becomes the sender.
+// because sources are compared exactly when a message is routed (against the channel
+// table in src/channels.ts for chat channels, and against the routing rules in
+// queue.ts for everything else), so a value that drifts between firmware releases
+// would silently change routing and fragment message history. Devices are told apart
+// by the "client" field instead, which becomes the sender.
 export async function handlePebbleIndexWebhookRequest(
   request: http.IncomingMessage,
   response: http.ServerResponse,
@@ -109,13 +110,13 @@ export async function handlePebbleIndexWebhookRequest(
         const { storedPath } = await saveAttachment(audio, `recording-${recordedAt}.m4a`, "audio/mp4");
         attachments = [{ storedPath, originalFilename: `recording-${recordedAt}.m4a`, mimeType: "audio/mp4", size: audio.length }];
       }
-      log.info("[solonbot] Enqueueing Pebble Index recording from:", client);
+      log.info("[stavrobot] Enqueueing Pebble Index recording from:", client);
       void enqueueMessage(message, "pebble-index", client, attachments);
     })().catch((error: unknown) => {
-      log.error("[solonbot] Error processing Pebble Index webhook:", error);
+      log.error("[stavrobot] Error processing Pebble Index webhook:", error);
     });
   } catch (error) {
-    log.error("[solonbot] Error handling Pebble Index webhook request:", error);
+    log.error("[stavrobot] Error handling Pebble Index webhook request:", error);
     if (!response.headersSent) {
       const errorMessage = error instanceof Error ? error.message : String(error);
       response.writeHead(500, { "Content-Type": "application/json" });
