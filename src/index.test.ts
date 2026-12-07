@@ -1,5 +1,8 @@
+import fs from "node:fs/promises";
 import http from "http";
 import net from "net";
+import os from "node:os";
+import path from "node:path";
 import { Readable } from "stream";
 import { describe, it, expect, vi } from "vitest";
 import { createAppServer, handlePageQueryRequest, handlePageMutationRequest, checkBasicAuth, readRequestBody, handleChatRequest, isPublicRoute } from "./index.js";
@@ -8,6 +11,8 @@ import type { Config } from "./config.js";
 import { log } from "./log.js";
 import { enqueueMessage } from "./queue.js";
 import { saveAttachment } from "./uploads.js";
+import { CSP_HEADER_VALUE } from "./csp.js";
+import { getStoredFile } from "./stored-files.js";
 
 // Mock queue and uploads so handleChatRequest tests don't need real infrastructure.
 vi.mock("./queue.js", () => ({
@@ -19,6 +24,13 @@ vi.mock("./uploads.js", () => ({
   handleUploadRequest: vi.fn(),
   saveAttachment: vi.fn().mockResolvedValue({ storedPath: "/tmp/upload-test.txt", storedFilename: "upload-test.txt" }),
 }));
+
+// The route is tested against a file the test writes itself, so the lookup is
+// replaced. The store directory the module computes itself is not writable here.
+vi.mock("./stored-files.js", async () => {
+  const actual = await vi.importActual<typeof import("./stored-files.js")>("./stored-files.js");
+  return { ...actual, getStoredFile: vi.fn() };
+});
 
 // Minimal mock of http.IncomingMessage with only the fields the handler reads.
 function makeMockRequest(headers: Record<string, string> = {}): http.IncomingMessage {
@@ -717,6 +729,231 @@ function sendRawRequest(server: http.Server, rawRequest: string): Promise<string
     socket.on("error", reject);
   });
 }
+
+describe("page response headers", () => {
+  it("serves a page's own Content-Security-Policy in place of the global one", async () => {
+    const pagePolicy = "default-src 'self'; img-src https://tiles.example.com";
+    const pool = {
+      query: vi.fn().mockImplementation((text: string, values: string[]) => {
+        const isKnownPage = values[0] === "map";
+        return Promise.resolve({
+          rows: isKnownPage ? [{ mimetype: "text/html", data: Buffer.from("<h1>Map</h1>"), is_public: true, queries: null, mutations: null, headers: { "Content-Security-Policy": pagePolicy } }] : [],
+          rowCount: isKnownPage ? 1 : 0,
+        } as unknown as QueryResult);
+      }),
+    } as unknown as Pool;
+    const server = createAppServer({} as unknown as Config, pool);
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+
+    try {
+      const pageResponse = await sendRawRequest(server, "GET /pages/map HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+      expect(pageResponse.startsWith("HTTP/1.1 200 ")).toBe(true);
+      // Counting occurrences also catches the two policies being sent side by side,
+      // which a browser would apply as one intersection rather than the page's policy.
+      const policyCount = pageResponse.toLowerCase().split("content-security-policy:").length - 1;
+      expect(policyCount).toBe(1);
+      expect(pageResponse).toContain(`Content-Security-Policy: ${pagePolicy}\r\n`);
+      expect(pageResponse).not.toContain(CSP_HEADER_VALUE);
+
+      // A missing page keeps the global policy only.
+      const missingResponse = await sendRawRequest(server, "GET /pages/missing HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+      expect(missingResponse.startsWith("HTTP/1.1 404 ")).toBe(true);
+      expect(missingResponse).toContain(`Content-Security-Policy: ${CSP_HEADER_VALUE}`);
+      expect(missingResponse).not.toContain(pagePolicy);
+    } finally {
+      server.close();
+    }
+  });
+
+  // A page sets its own headers, so an agent-written page could be fetched as a
+  // service worker script and then control the whole origin. The browser marks
+  // such a fetch with this header, and the request must be refused before the
+  // page is looked up.
+  it("answers a service worker script request for a page with 403, without looking the page up", async () => {
+    const pool = { query: vi.fn() } as unknown as Pool;
+    const server = createAppServer({} as unknown as Config, pool);
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+
+    try {
+      const response = await sendRawRequest(server, "GET /pages/map HTTP/1.1\r\nHost: localhost\r\nService-Worker: script\r\nConnection: close\r\n\r\n");
+      expect(response.startsWith("HTTP/1.1 403 ")).toBe(true);
+      expect(vi.mocked(pool.query)).not.toHaveBeenCalled();
+    } finally {
+      server.close();
+    }
+  });
+});
+
+describe("stored file route", () => {
+  it("requires auth and answers with the sandbox policy in place of the global one", async () => {
+    const password = "secret";
+    const authorization = `Authorization: Basic ${Buffer.from(`user:${password}`).toString("base64")}\r\n`;
+    const storedDirectory = await fs.mkdtemp(path.join(os.tmpdir(), "stavrobot-stored-route-"));
+    await fs.writeFile(path.join(storedDirectory, "12"), "image bytes");
+    vi.mocked(getStoredFile).mockResolvedValue({
+      filePath: path.join(storedDirectory, "12"),
+      file: { id: "12", filename: "photo.png", mimetype: "image/png", size: 11, description: "", createdAt: new Date() },
+    });
+    const server = createAppServer({ password } as unknown as Config, {} as unknown as Pool);
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+
+    try {
+      const unauthorizedResponse = await sendRawRequest(server, "GET /files/12 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+      expect(unauthorizedResponse.startsWith("HTTP/1.1 401 ")).toBe(true);
+      const unauthorizedPolicyCount = unauthorizedResponse.toLowerCase().split("content-security-policy:").length - 1;
+      expect(unauthorizedPolicyCount).toBe(1);
+      expect(unauthorizedResponse).toContain("Content-Security-Policy: sandbox\r\n");
+      expect(unauthorizedResponse).not.toContain(CSP_HEADER_VALUE);
+
+      const servedResponse = await sendRawRequest(server, `GET /files/12 HTTP/1.1\r\nHost: localhost\r\n${authorization}Connection: close\r\n\r\n`);
+      expect(servedResponse.startsWith("HTTP/1.1 200 ")).toBe(true);
+      // Counting also catches the two policies being sent side by side.
+      const policyCount = servedResponse.toLowerCase().split("content-security-policy:").length - 1;
+      expect(policyCount).toBe(1);
+      expect(servedResponse).toContain("Content-Security-Policy: sandbox\r\n");
+      expect(servedResponse).not.toContain(CSP_HEADER_VALUE);
+      expect(servedResponse).toContain("Content-Type: image/png\r\n");
+      expect(servedResponse).toContain("Content-Length: 11\r\n");
+      expect(servedResponse.endsWith("image bytes")).toBe(true);
+
+      // Each refused text would otherwise steer a disk path or reach Postgres.
+      // The mock answers the one lookup with "12", an id from before the
+      // ShortUUID migration, which is still accepted.
+      for (const idText of ["", "a/b", "..%2F12", "v3sbQ2dYGDQ37oUhK2cJ4uXX", "a%20b"]) {
+        const invalidIdResponse = await sendRawRequest(server, `GET /files/${idText} HTTP/1.1\r\nHost: localhost\r\n${authorization}Connection: close\r\n\r\n`);
+        expect(invalidIdResponse.startsWith("HTTP/1.1 404 ")).toBe(true);
+      }
+      expect(vi.mocked(getStoredFile)).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(getStoredFile)).toHaveBeenCalledWith(expect.anything(), "12");
+
+      const shortUuidResponse = await sendRawRequest(server, `GET /files/v3sbQ2dYGDQ37oUhK2cJ4u HTTP/1.1\r\nHost: localhost\r\n${authorization}Connection: close\r\n\r\n`);
+      expect(shortUuidResponse.startsWith("HTTP/1.1 200 ")).toBe(true);
+      expect(vi.mocked(getStoredFile)).toHaveBeenLastCalledWith(expect.anything(), "v3sbQ2dYGDQ37oUhK2cJ4u");
+    } finally {
+      server.close();
+      await fs.rm(storedDirectory, { recursive: true, force: true });
+    }
+  });
+});
+
+// Each case is sent over a socket because the check reads the exact Host and Origin
+// headers the server parsed. "Handled normally" means the request reached its route:
+// POST /chat answers 200 with the mocked queue, an unknown GET answers 404, and the
+// public bot verify route answers 404 for an empty body.
+describe("createAppServer cross-site write refusal", () => {
+  const password = "secret";
+  const authorization = `Authorization: Basic ${Buffer.from(`user:${password}`).toString("base64")}\r\n`;
+  const chatBody = JSON.stringify({ message: "hello" });
+  const cases: Array<{
+    label: string;
+    method: string;
+    pathname: string;
+    headers: Array<string>;
+    expectedStatus: number;
+  }> = [
+    {
+      label: "a foreign Origin on an authenticated POST",
+      method: "POST", pathname: "/chat", headers: ["Host: localhost", "Origin: https://evil.example"], expectedStatus: 403,
+    },
+    {
+      label: "a null Origin on an authenticated POST",
+      method: "POST", pathname: "/chat", headers: ["Host: localhost", "Origin: null"], expectedStatus: 403,
+    },
+    {
+      label: "an Origin that does not parse as a URL on an authenticated POST",
+      method: "POST", pathname: "/chat", headers: ["Host: localhost", "Origin: https://"], expectedStatus: 403,
+    },
+    {
+      label: "a same-origin Origin on an authenticated POST",
+      method: "POST", pathname: "/chat", headers: ["Host: localhost", "Origin: http://localhost"], expectedStatus: 200,
+    },
+    {
+      label: "no Origin on an authenticated POST",
+      method: "POST", pathname: "/chat", headers: ["Host: localhost"], expectedStatus: 200,
+    },
+    {
+      label: "an Origin matching X-Forwarded-Host but not Host",
+      method: "POST", pathname: "/chat",
+      headers: ["Host: localhost", "X-Forwarded-Host: public.example.com, proxy.internal", "Origin: https://public.example.com"],
+      expectedStatus: 200,
+    },
+    {
+      label: "an Origin that is only a later value of X-Forwarded-Host",
+      method: "POST", pathname: "/chat",
+      headers: ["Host: internal.example", "X-Forwarded-Host: other.example, public.example.com", "Origin: https://public.example.com"],
+      expectedStatus: 403,
+    },
+    {
+      label: "a foreign Origin on an authenticated GET",
+      method: "GET", pathname: "/no-such-route", headers: ["Host: localhost", "Origin: https://evil.example"], expectedStatus: 404,
+    },
+    {
+      label: "a foreign Origin on a public POST route",
+      method: "POST", pathname: "/bot/verify", headers: ["Host: localhost", "Origin: https://evil.example"], expectedStatus: 404,
+    },
+  ];
+
+  it.each(cases)("answers $expectedStatus when sent $label", async ({ method, pathname, headers, expectedStatus }) => {
+    vi.mocked(enqueueMessage).mockClear();
+    const server = createAppServer({ password } as unknown as Config, {} as Pool);
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+
+    try {
+      const isChat = pathname === "/chat";
+      const contentType = isChat ? "Content-Type: application/json\r\n" : "";
+      const body = isChat ? chatBody : "";
+      const raw = `${method} ${pathname} HTTP/1.1\r\n${headers.join("\r\n")}\r\n${authorization}${contentType}Content-Length: ${Buffer.byteLength(body)}\r\nConnection: close\r\n\r\n${body}`;
+      const response = await sendRawRequest(server, raw);
+      expect(response.startsWith(`HTTP/1.1 ${expectedStatus} `)).toBe(true);
+      if (expectedStatus === 403) {
+        expect(response).toContain(JSON.stringify({ error: "Cross-site request refused" }));
+      }
+    } finally {
+      server.close();
+    }
+  });
+
+  it("sets the nosniff header and frame-ancestors on every response", async () => {
+    const server = createAppServer({ password } as unknown as Config, {} as Pool);
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+
+    try {
+      const response = await sendRawRequest(server, "GET /no-such-route HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+      expect(response).toContain("X-Content-Type-Options: nosniff\r\n");
+      expect(CSP_HEADER_VALUE).toContain("frame-ancestors 'self'");
+    } finally {
+      server.close();
+    }
+  });
+});
+
+describe("approvals routes", () => {
+  // Each case is sent over a socket so the real server answers it: authentication
+  // and the content type check live in the server and in the handler, not in a
+  // function a test could call directly.
+  it.each([
+    { label: "approve without a password", method: "POST", pathname: "/api/approvals/approve", password: false, contentType: "application/json", status: 401 },
+    { label: "revoke without a password", method: "POST", pathname: "/api/approvals/revoke", password: false, contentType: "application/json", status: 401 },
+    { label: "approve with a form content type", method: "POST", pathname: "/api/approvals/approve", password: true, contentType: "application/x-www-form-urlencoded", status: 415 },
+    { label: "revoke with a form content type", method: "POST", pathname: "/api/approvals/revoke", password: true, contentType: "application/x-www-form-urlencoded", status: 415 },
+    { label: "approve with no content type", method: "POST", pathname: "/api/approvals/approve", password: true, contentType: "", status: 415 },
+    { label: "ask for a request without a password", method: "POST", pathname: "/api/approvals/request", password: false, contentType: "application/json", status: 401 },
+    { label: "ask for a request with a form content type", method: "POST", pathname: "/api/approvals/request", password: true, contentType: "application/x-www-form-urlencoded", status: 415 },
+  ])("rejects $label with $status", async ({ method, pathname, password, contentType, status }) => {
+    const server = createAppServer({ password: "secret" } as unknown as Config, {} as Pool);
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+
+    try {
+      const authorization = password ? `Authorization: Basic ${Buffer.from("user:secret").toString("base64")}\r\n` : "";
+      const type = contentType === "" ? "" : `Content-Type: ${contentType}\r\n`;
+      const raw = `${method} ${pathname} HTTP/1.1\r\nHost: localhost\r\n${authorization}${type}Content-Length: 0\r\nConnection: close\r\n\r\n`;
+      const response = await sendRawRequest(server, raw);
+      expect(response.startsWith(`HTTP/1.1 ${status} `)).toBe(true);
+    } finally {
+      server.close();
+    }
+  });
+});
 
 describe("createAppServer request URL parsing", () => {
   it("ignores a malformed Host header, rejects a malformed request target, and keeps serving", async () => {

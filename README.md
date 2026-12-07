@@ -24,6 +24,7 @@ It has all the nice features of an AI assistant, but focuses on sandboxing, isol
 - **Self-programming.** The agent can program and extend itself.
 - **Sandboxed Python execution.** Arbitrary Python with pip dependencies via `uv`, isolated from the host environment.
 - **Scheduling.** The agent can schedule its own recurring or one-shot tasks.
+- **Permanent file storage.** Files that arrive by upload or that the agent produces are temporary and deleted after 3 days. The agent can save the ones worth keeping in a permanent file store (`./data/app/files` on the host) with a description, and find, send or delete them later. The hourly `pg-backup` job only dumps the database, not this directory, so back up `./data/app/files` yourself.
 
 ## Quickstart
 
@@ -353,7 +354,10 @@ public or private.
 
 - `GET /pages/<path>` (**public route, per-page auth**). Serves the latest version of the
   page with its stored MIME type. Private pages require Basic auth. Deleted or unknown
-  pages return `404`.
+  pages return `404`. A page may define its own response headers (for example a
+  page-specific `Content-Security-Policy`); these are sent with the page itself and
+  replace the app-wide header of the same name, and a page `Content-Security-Policy`
+  replaces the app-wide policy rather than extending it.
 - `GET /api/pages/<path>/queries/<name>` (**public route, per-page auth**). Runs a named
   read-only SQL query stored with the page and returns the rows as a JSON array. Query
   placeholders of the form `$param:foo` are filled from the `?foo=` query string; a
@@ -364,6 +368,16 @@ public or private.
   supply the `$param:foo` placeholders; a missing key returns `400`, and a non-JSON
   content type returns `415` (CSRF protection). Unlike queries, mutations are not
   public even when the page is, and are not run in a read-only transaction.
+
+### Stored files
+
+Files the agent has saved in its permanent file store are served so that pages can embed them.
+
+- `GET /files/<id>` (**always requires auth**). Streams the stored file with its MIME type.
+  There is no public access, so a stored file does not load for a visitor of a public page.
+- Every response from this route is sent with `Content-Security-Policy: sandbox` in place
+  of the policy the rest of the web UI uses. Stored files come from anyone who sends the
+  bot a file, so an HTML or SVG file opened directly must not be able to run a script.
 
 ### Database explorer
 
@@ -380,13 +394,24 @@ These proxy to the plugin runner. Bodies are JSON.
 
 - `GET /api/settings/plugins/list`: all installed plugins.
 - `GET /api/settings/plugins/<name>/detail`: one plugin's manifest.
+- Both `GET` endpoints include `repository` for a plugin installed from git: the URL
+  it was installed from, with any password, query string and fragment removed. `http`
+  and `https` URLs also lose the user name, since tokens are often put there; other
+  forms such as `git@github.com:user/repo.git` or `ssh://git@host/user/repo.git` keep
+  the user name, because it is part of the address rather than a secret. The field is
+  omitted for editable and MCP plugins, and when no origin could be recorded (for
+  example because the checkout has no remote, or the origin could not be read safely).
 - `GET /api/settings/plugins/<name>/config`: the plugin's configuration **without its
   secret values**. Returns `{ "schema", "set", "values" }`. `schema` maps each key to
   its description, whether it is required, and its resolved `type` (`secret`, `text`,
   `boolean`, `number`, or `select`; selects also include `options`). `set` maps each key
   to whether a value is stored. `values` contains saved values only for non-secret
   types; secret values are never sent to the browser.
-- `POST /api/settings/plugins/install`: body `{ "url": "<git url>" }`.
+- `POST /api/settings/plugins/install`: body `{ "url": "<git url>" }`. A private
+  repository can be installed with a token in the URL (`https://user:token@host/repo`);
+  the token is used for the clone and then dropped from the checkout, so it is not kept
+  anywhere. **Updating** a plugin installed that way fails, because the update has no token
+  to authenticate with; remove it and install it again to update.
 - `POST /api/settings/plugins/add-mcp`: body `{ "name", "description", "server" }`; adds an
   MCP server as a plugin. `server` is the spec object described below.
 - `POST /api/settings/plugins/update`: body `{ "name": "<plugin>" }`. Skips the init
@@ -411,6 +436,32 @@ These proxy to the plugin runner. Bodies are JSON.
   identities from `[owner]` are always added back if omitted. Returns the saved
   allowlist.
 
+### Approvals
+
+These require auth.
+
+- `GET /api/approvals`: returns `{ "pending", "grants" }`. `pending` lists the calls
+  that wait for your approval, each with `id`, `plugin`, `tool`, `parameters`,
+  `agentName`, and `createdAt`. Each entry of `parameters` has `name`, `value` (the
+  whole value, with zero-width and bidirectional characters written out) and
+  `escaped` (the same value on one line, as the notification shows it). `grants` lists
+  the approvals you have given, each with `id`, `plugin`, `tool`, `duration`, and
+  `expiresAt` (null for `always`).
+- `POST /api/approvals/request`: body `{ "secret": "<secret from the approval message>" }`.
+  Returns the one waiting call that the secret belongs to, in the form of `pending`
+  above, with its `id`. `404` if no waiting call has that secret, which is also the
+  answer after the call was approved. The secret is the part of the approval link
+  after `#`. It is sent only in this body, and never in a query string or a path.
+- `POST /api/approvals/approve`: body
+  `{ "secret": "<secret from the approval message>", "duration": "once" | "hour" | "day" | "always" }`.
+  Approves the waiting call that the secret belongs to, for that duration. A request
+  `id` is not accepted: the `pending` list is readable by any page on this origin,
+  so only the secret proves that the request comes from the owner. `404` if no
+  waiting call has that secret. No approval is given in that case.
+- `POST /api/approvals/revoke`: body `{ "id": "<grant id>" }`. Takes back an
+  approval. `404` if no approval has that ID. Revoking needs no secret, because it
+  only takes an approval away.
+
 ### Login and Signal captcha
 
 - `GET /login/events`: server-sent events stream that drives the OAuth login flow started
@@ -424,7 +475,8 @@ These proxy to the plugin runner. Bodies are JSON.
 ### Web UI pages
 
 `GET /` (chat), `/login`, `/explorer`, `/settings` (the Settings screen), `/settings/config`,
-`/settings/plugins`, `/settings/allowlist`, and `/signal/captcha` serve the HTML pages that
+`/settings/plugins`, `/settings/allowlist`, `/approvals` (reached from the Settings
+screen), and `/signal/captcha` serve the HTML pages that
 use the endpoints above. `/plugins` redirects to `/settings/plugins`. The web chat on the
 overview page accepts file attachments (picked, pasted, or dropped onto the chat), with a
 10 MB limit per file and an 18 MB limit per message.
@@ -580,6 +632,71 @@ YAML front matter with `title`, `description`, `version`, and an optional `autho
 followed by the plain-language instructions in the body. See
 [SKILL-AUTHORING.md](misc/SKILL-AUTHORING.md) for the full authoring guide. Submit a PR
 against the `pages` branch.
+
+## Approvals
+
+A plugin can mark a tool as one that needs your approval. The bot can then call that
+tool only after you approve the call. The sysadmin plugin does this for `run_command`,
+so no command runs on a server until you allow it.
+
+A tool can ask for approval on every call, or on each value of one parameter. For
+`run_command` that parameter is the server, so you approve each server separately.
+
+When the bot wants to call such a tool, it sends you a message with the agent's name,
+the plugin and tool, the parameters of the call, and a link to the call on
+`/approvals`. The link ends with a secret that belongs to that one waiting call. Each
+parameter value is shown in its escaped form: it is written as JSON on one line, with
+line breaks, control characters and invisible or bidirectional characters written out
+(such as `\n` or `\u202e`), so a value cannot hide a second line or reverse part of
+the text. A value is cut at 500 characters in the message. The message
+goes to the channel you last wrote to the bot on, among Telegram, Signal, WhatsApp, and
+email. After a restart, until you have written once, it goes to the first of those that
+is set up. The waiting call is also on the `/approvals` page, which you reach from
+`/settings`. That page lists the waiting calls with every parameter value in full,
+also in the escaped form of the message, but it has no approve buttons. The bot ends
+its turn and tells the person who asked that it waits for your approval. Nothing runs
+while you decide.
+
+You can approve in two ways:
+
+- **On Telegram:** the message has four buttons, one per duration. Tap one, and the
+  message shows what you approved. The buttons are only there when the message shows
+  the whole call. When a call is too long to show in full, the message says so and has
+  no buttons; open the link in the message to see the whole call and approve it there.
+- **On any channel:** open the link in the message. It takes you to `/approvals` and
+  shows that one call with four buttons, one per duration. Pick one.
+
+The link in the message is the only way to approve on the web, and each link works
+for one waiting call only. The bot can publish pages on the same address as the web
+interface, and a page could act under your login. The secret in the link is the one
+thing such a page cannot read, so an approval needs it. If the bot cannot reach you
+on any channel, you can see the waiting calls on `/approvals`, but you cannot approve
+them there.
+
+Once you approve, the page says that the request is no longer waiting.
+
+You choose how long an approval lasts:
+
+- **This time:** allows only the call shown. It expires after 10 minutes.
+- **1 hour**, **1 day**, or **Always:** allows every later call of the tool, or every
+  later call with the same value as the call shown (the same server, for `run_command`),
+  until the approval expires.
+
+Once you approve, the bot gets a message that asks it to make the same call again.
+
+To see the calls that wait and the approvals you have given, open `/approvals` from
+`/settings`. To take back an approval, press **Revoke** next to it there. The next
+call then waits for a new approval. Approvals are stored in `data/approvals.json`. A
+waiting call is forgotten when the bot restarts; the bot asks again the next time it
+tries the call. When you remove a plugin, or install one under a name that was used
+before, the approvals of that plugin name are deleted, and so are its waiting calls.
+The plugin then asks for your approval again.
+
+A tool that needs approval cannot have a `file` parameter yet. A call of such a tool is
+refused with an error that says so.
+
+Approvals protect the tools of plugins you installed from a git URL. A plugin that the
+bot wrote or changed itself can drop the approval, because the bot edits those plugins.
 
 ## How to make your own plugin
 

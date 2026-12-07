@@ -1,6 +1,9 @@
 import { createHash, timingSafeEqual } from "crypto";
+import { createReadStream, type Stats } from "node:fs";
+import fs from "node:fs/promises";
 import http from "http";
 import path from "path";
+import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "url";
 import type { Pool } from "pg";
 import type { Config } from "./config.js";
@@ -57,14 +60,12 @@ import { handleOpenAiApiRequest } from "./openai-api.js";
 import { handleBotMessageRequest, handleBotVerifyRequest } from "./bot.js";
 import { initializeEmailTransport } from "./email-api.js";
 import { log } from "./log.js";
-
-const CSP_HEADER_VALUE =
-  "default-src 'self'; " +
-  "script-src 'self' https://cdn.jsdelivr.net 'unsafe-inline'; " +
-  "style-src 'self' 'unsafe-inline'; " +
-  "font-src 'self'; " +
-  "img-src 'self' data:; " +
-  "connect-src 'self'";
+import { CSP_HEADER_VALUE } from "./csp.js";
+import { getStoredFile, isStoredFileId } from "./stored-files.js";
+import { validatePageHeaders, validatePageMimetype } from "./pages.js";
+import { registerApprovalMessageSender, registerApprovalNotifier } from "./approvals.js";
+import { notifyOwnerOfApprovalRequest } from "./approval-notifier.js";
+import { serveApprovalsPage, handleGetApprovalsRequest, handleApproveRequest, handleApprovalRequestLookup, handleRevokeRequest } from "./approvals-page.js";
 
 export function isPublicRoute(method: string, pathname: string): boolean {
   if (method === "POST" && pathname === "/email/webhook") {
@@ -97,6 +98,53 @@ export function isPublicRoute(method: string, pathname: string): boolean {
   // Page mutations are deliberately not public: they always require Basic Auth,
   // regardless of the page's is_public flag. The global auth check in main() covers them.
   return false;
+}
+
+// Browsers attach the owner's Basic auth to any request a page makes to this app,
+// including a cross-site HTML form POST, so a route that is not protected by a JSON
+// content-type check (POST /chat, the plugin settings routes, /api/upload, ...) can be
+// written to by any website the owner visits. Browsers always send an Origin header on
+// such a POST, so a write whose Origin is not this app's own host is refused here.
+// Requests without an Origin header come from non-browser callers (the coder, the
+// signal bridge, internalFetch, scripts) and are left alone.
+export function crossSiteWriteReason(
+  method: string,
+  pathname: string,
+  headers: http.IncomingHttpHeaders,
+): string | null {
+  if (method === "GET" || method === "HEAD" || method === "OPTIONS" || isPublicRoute(method, pathname)) {
+    return null;
+  }
+  const origin = headers.origin;
+  if (origin === undefined) {
+    return null;
+  }
+  // "null" is what a browser sends for an opaque origin (a sandboxed frame, a data: or
+  // file: page), so it identifies the request as cross-site without naming a host.
+  if (origin === "null") {
+    return "an opaque origin";
+  }
+  let originHost: string;
+  try {
+    originHost = new URL(origin).host.toLowerCase();
+  } catch {
+    return "a malformed origin";
+  }
+  // Host names are case-insensitive and the URL parser lowercases the origin, so the
+  // headers are compared the same way. X-Forwarded-Host is accepted because a reverse
+  // proxy may rewrite Host to the internal address. Only its first value counts, since
+  // a cross-site page cannot set that header without a CORS preflight, which this app
+  // never answers.
+  const forwardedHost = headers["x-forwarded-host"];
+  const normalize = (value: string | undefined): string => (value ?? "").trim().toLowerCase();
+  const allowedHosts = [
+    normalize(headers.host),
+    normalize((Array.isArray(forwardedHost) ? forwardedHost[0] : forwardedHost)?.split(",")[0]),
+  ];
+  if (allowedHosts.includes(originHost)) {
+    return null;
+  }
+  return `origin ${origin}`;
 }
 
 export function checkBasicAuth(request: http.IncomingMessage, password: string): boolean {
@@ -516,6 +564,20 @@ async function handlePageRequest(
   pool: Pool,
 ): Promise<void> {
   try {
+    // A browser sends this header when it fetches a script to install as a
+    // service worker. A page sets its own response headers, among them
+    // Service-Worker-Allowed, and its own mimetype, so an agent-written page
+    // could otherwise be installed as a service worker for this whole origin.
+    // A service worker then sees every later request to the origin, the
+    // approvals page included, and could act as the owner from there. The check
+    // runs before the page is looked up, so the answer does not depend on
+    // whether a page exists.
+    if (request.headers["service-worker"] === "script") {
+      log.warn(`[stavrobot] Refusing a service worker script request for ${pathname}`);
+      response.writeHead(403, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({ error: "A page cannot be installed as a service worker" }));
+      return;
+    }
     // Strip the "/pages/" prefix and any trailing slash to get the stored path.
     const pagePath = pathname.slice("/pages/".length).replace(/\/+$/, "");
     if (pagePath === "") {
@@ -543,10 +605,93 @@ async function handlePageRequest(
     }
 
     log.info(`[stavrobot] Serving page: ${pagePath} (public: ${page.isPublic})`);
-    response.writeHead(200, { "Content-Type": page.mimetype });
+    // Rows written through execute_sql skip the upsert check, and writeHead applies
+    // headers one at a time, so a header Node rejects part-way through would leave
+    // the page's own Content-Security-Policy on the error response. Nothing from the
+    // page is sent unless all of it can be.
+    const invalidMimetype = validatePageMimetype(page.mimetype);
+    const invalidHeader = page.headers === null ? null : validatePageHeaders(page.headers);
+    if (invalidMimetype !== null || invalidHeader !== null) {
+      log.error(`[stavrobot] Refusing to serve page with an unusable header: ${pagePath}`);
+      response.writeHead(500, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({ error: "Page has an invalid header" }));
+      return;
+    }
+    // Headers given to writeHead replace the headers set earlier with setHeader
+    // under the same case-insensitive name, so a page Content-Security-Policy
+    // replaces the global one instead of being merged with it. Content-Type is
+    // listed last because the page headers are refused it at upsert time.
+    response.writeHead(200, { ...page.headers, "Content-Type": page.mimetype });
     response.end(page.data);
   } catch (error) {
     log.error("[stavrobot] Error handling page request:", error);
+    const errorMessage = error instanceof Error ? error.message : String(error);
+    response.writeHead(500, { "Content-Type": "application/json" });
+    response.end(JSON.stringify({ error: errorMessage }));
+  }
+}
+
+// The route is not in isPublicRoute, so the central Basic auth check in
+// createAppServer has already run when this is called.
+async function handleStoredFileRequest(
+  response: http.ServerResponse,
+  pool: Pool,
+  pathname: string,
+): Promise<void> {
+  try {
+    const id = pathname.slice("/files/".length);
+    if (!isStoredFileId(id)) {
+      response.writeHead(404, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({ error: "Not found" }));
+      return;
+    }
+
+    const stored = await getStoredFile(pool, id);
+    if (stored === null) {
+      response.writeHead(404, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({ error: "Not found" }));
+      return;
+    }
+
+    // The mimetype is written by the agent, so it gets the same check a page's
+    // mimetype gets before it is used as a header value.
+    const invalidMimetype = validatePageMimetype(stored.file.mimetype);
+    if (invalidMimetype !== null) {
+      log.error(`[stavrobot] Refusing to serve stored file ${id} with an unusable mimetype: ${invalidMimetype}`);
+      response.writeHead(500, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({ error: "Stored file has an invalid mimetype" }));
+      return;
+    }
+
+    // The file is checked before any header is sent, so a file that is missing
+    // on disk is still answered as a not-found instead of a broken 200.
+    let stats: Stats;
+    try {
+      stats = await fs.stat(stored.filePath);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+        throw error;
+      }
+      log.warn(`[stavrobot] Stored file ${id} has a row but no file on disk: ${stored.filePath}`);
+      response.writeHead(404, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({ error: "Not found" }));
+      return;
+    }
+
+    log.info(`[stavrobot] Serving stored file ${id} (${stored.file.mimetype}, ${stats.size} bytes)`);
+    response.writeHead(200, {
+      "Content-Type": stored.file.mimetype,
+      "Content-Length": stats.size,
+    });
+    // pipeline tears the source stream down on every exit, a client disconnect
+    // included, so no file handle is left open. A failure from here on comes
+    // after the status line, so it cannot be answered with an error status
+    // any more; it is logged and the response stays cut short.
+    await pipeline(createReadStream(stored.filePath), response).catch((error: Error) => {
+      log.error(`[stavrobot] Error while streaming stored file ${id}:`, error);
+    });
+  } catch (error) {
+    log.error("[stavrobot] Error handling stored file request:", error);
     const errorMessage = error instanceof Error ? error.message : String(error);
     response.writeHead(500, { "Content-Type": "application/json" });
     response.end(JSON.stringify({ error: errorMessage }));
@@ -566,6 +711,10 @@ async function main(): Promise<void> {
   await seedCronEntries(pool);
   const agent = await createAgent(config, pool);
   initializeQueue(agent, pool, config);
+  registerApprovalMessageSender((message, targetAgentId) =>
+    enqueueMessage(message, "approval", undefined, undefined, targetAgentId),
+  );
+  registerApprovalNotifier((request) => notifyOwnerOfApprovalRequest(request, config, pool));
   await initializeScheduler(pool);
   initializeEmbeddingsWorker(pool, config);
 
@@ -601,22 +750,33 @@ export function createAppServer(config: Config, pool: Pool): http.Server {
     // search parameters are read from the result, so the fixed base has no effect on
     // routing. An absolute-form target can still be malformed enough to throw, which is
     // answered as a bad request rather than an uncaught exception.
-    let url: URL;
+    let url: URL | null = null;
     try {
       url = new URL(request.url || "/", "http://localhost");
     } catch {
       log.warn("[stavrobot] Rejecting request with a malformed request target:", request.url);
+    }
+
+    // Stored files come from arbitrary senders and share the origin of the
+    // authenticated web UI, so a stored HTML or SVG file opened directly must
+    // not run any script with that origin. The policy is chosen here, where
+    // the header is set, so every /files response carries the sandbox instead of
+    // the policy that allows same-origin scripts: the 401 of the central auth
+    // check, the 404 of an unknown id and the file itself alike.
+    response.setHeader("Content-Security-Policy", url !== null && url.pathname.startsWith("/files/") ? "sandbox" : CSP_HEADER_VALUE);
+    response.setHeader("X-Content-Type-Options", "nosniff");
+
+    if (url === null) {
       response.writeHead(400, { "Content-Type": "application/json" });
       response.end(JSON.stringify({ error: "Malformed request target" }));
       return;
     }
     const pathname = url.pathname;
 
-    response.setHeader("Content-Security-Policy", CSP_HEADER_VALUE);
-
-    if (config.password !== undefined && !isPublicRoute(request.method ?? "", pathname)) {
+    const method = request.method ?? "";
+    if (config.password !== undefined && !isPublicRoute(method, pathname)) {
       if (!checkBasicAuth(request, config.password)) {
-        log.info("[stavrobot] Unauthorized request:", request.method, pathname);
+        log.info("[stavrobot] Unauthorized request:", method, pathname);
         response.writeHead(401, {
           "Content-Type": "application/json",
           "WWW-Authenticate": `Basic realm="stavrobot"`,
@@ -624,6 +784,14 @@ export function createAppServer(config: Config, pool: Pool): http.Server {
         response.end(JSON.stringify({ error: "Unauthorized" }));
         return;
       }
+    }
+
+    const refusalReason = crossSiteWriteReason(method, pathname, request.headers);
+    if (refusalReason !== null) {
+      log.warn(`[stavrobot] Refusing ${method} ${pathname} from ${refusalReason}`);
+      response.writeHead(403, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({ error: "Cross-site request refused" }));
+      return;
     }
 
     if (request.method === "GET" && pathname === "/") {
@@ -700,6 +868,16 @@ export function createAppServer(config: Config, pool: Pool): http.Server {
       void handlePluginConfigureRequest(request, response);
     } else if (request.method === "GET" && pathname === "/settings/config") {
       serveConfigSettingsPage(response, config);
+    } else if (request.method === "GET" && pathname === "/approvals") {
+      serveApprovalsPage(response, config);
+    } else if (request.method === "GET" && pathname === "/api/approvals") {
+      void handleGetApprovalsRequest(response, pool);
+    } else if (request.method === "POST" && pathname === "/api/approvals/approve") {
+      void handleApproveRequest(request, response);
+    } else if (request.method === "POST" && pathname === "/api/approvals/request") {
+      void handleApprovalRequestLookup(request, response, pool);
+    } else if (request.method === "POST" && pathname === "/api/approvals/revoke") {
+      void handleRevokeRequest(request, response);
     } else if (request.method === "GET" && pathname === "/settings/allowlist") {
       serveAllowlistPage(response, config);
     } else if (request.method === "GET" && pathname === "/settings") {
@@ -722,6 +900,8 @@ export function createAppServer(config: Config, pool: Pool): http.Server {
       void handlePageMutationRequest(request, response, pathname, pool);
     } else if (request.method === "GET" && pathname.startsWith("/pages/")) {
       void handlePageRequest(request, response, pathname, config.password, pool);
+    } else if (request.method === "GET" && pathname.startsWith("/files/")) {
+      void handleStoredFileRequest(response, pool, pathname);
     } else {
       response.writeHead(404, { "Content-Type": "application/json" });
       response.end(JSON.stringify({ error: "Not found" }));

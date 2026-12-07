@@ -273,10 +273,17 @@ changes.  This file is the plugin authoring guide used by the coder agent.
   accessible without authentication.
 - When in doubt, require auth. It is better to accidentally require auth on something
   that could be public than to accidentally expose something that should be private.
+- Every write request (any method other than GET, HEAD or OPTIONS) to a non-public route
+  is covered by the central cross-site check in `createAppServer` (`crossSiteWriteReason`
+  in `index.ts`): a request with an `Origin` header that is not this app's own host is
+  refused with 403. New routes are covered automatically. Do not bypass it, do not
+  re-implement it per route, and do not make a write route public in `isPublicRoute`
+  just to avoid it. Requests without an `Origin` header come from non-browser callers
+  and are allowed through.
 
 ## Pages
 
-- The `pages` table schema: `id` (serial PK), `path` (text), `version` (integer), `mimetype` (text), `data` (BYTEA), `is_public` (boolean, default false), `queries` (JSONB, nullable), `mutations` (JSONB, nullable), `created_at` (timestamptz). Unique constraint on `(path, version)`.
+- The `pages` table schema: `id` (serial PK), `path` (text), `version` (integer), `mimetype` (text), `data` (BYTEA), `is_public` (boolean, default false), `queries` (JSONB, nullable), `mutations` (JSONB, nullable), `headers` (JSONB, nullable), `created_at` (timestamptz). Unique constraint on `(path, version)`.
 - Versioning model: every edit inserts a new version row; a delete inserts a tombstone (empty data). Old versions are never removed.
 - Pages are served at `GET /pages/<path>` — the latest version is returned. If the latest version is a tombstone (empty data), the page is treated as deleted (404).
 - `is_public` controls auth: false requires authentication, true is publicly accessible.
@@ -284,6 +291,15 @@ changes.  This file is the plugin authoring guide used by the coder agent.
 - The `/pages/` prefix is whitelisted in `isPublicRoute` so the route is reachable without a session cookie, but the route handler enforces auth for non-public pages.
 - Named queries: pages can define SQL queries in the `queries` JSONB column, fetchable via `GET /api/pages/<path>/queries/<name>`.
 - Named mutations: pages can define SQL mutations in the `mutations` JSONB column, run via `POST /api/pages/<path>/mutations/<name>`. Mutation endpoints always require auth even for public pages, require a JSON content type (CSRF protection), allow any SQL verb but only a single statement, and are not run in a read-only transaction.
+- Custom headers: pages can define response headers in the `headers` JSONB column (a name-to-string map), sent on the 200 response of `GET /pages/<path>` only. They are validated at `manage_pages` upsert with `http.validateHeaderName`/`http.validateHeaderValue`; `Content-Type`, `Content-Length`, `Transfer-Encoding`, `Trailer`, `Connection`, `Set-Cookie`, and `Service-Worker-Allowed` are refused (the last one so that a service worker installed from a page can never reach paths outside the page's own directory). The same check runs on the stored mimetype and headers before a page is served. A page `Content-Security-Policy` replaces the global one (`CSP_HEADER_VALUE` in `src/csp.ts`) and is never merged with it.
+
+## Stored files
+
+- The `stored_files` table schema: `id` (TEXT PK), `filename` (text), `mimetype` (text), `size` (bigint), `description` (text, default ''), `created_at` (timestamptz).
+- The id is a ShortUUID (`short-uuid`'s `generate()`, 22 base58 characters) that the app generates and passes to `insertStoredFile`; the database does not assign ids. Rows that predate migration 2 keep their old numeric ids as text (e.g. `'12'`), and their files keep their names on disk. `isStoredFileId` (`/^[A-Za-z0-9]{1,22}$/`) accepts both forms, and every id is checked with it before it reaches Postgres or the filesystem. The bytes are not in the database: they live at `/app/data/files/<id>` (`./data/app/files` on the host), named by the row id only. The filename is metadata and is never part of a store path.
+- The LLM agent manages stored files via the `manage_stored_files` tool (`src/stored-files-tool.ts`).
+- Files are served at `GET /files/<id>` by `handleStoredFileRequest` in `src/index.ts`. The route is never added to `isPublicRoute`, so the central Basic auth check covers it; there are no public stored files.
+- Every `/files` response must carry `Content-Security-Policy: sandbox` in place of the global `CSP_HEADER_VALUE` (never both). Stored files come from arbitrary senders and share the origin of the authenticated web UI, so an HTML or SVG file opened directly must not run a script. Keep `X-Content-Type-Options: nosniff`. The stored mimetype is validated with `validatePageMimetype` before it is sent.
 
 ## General rules
 

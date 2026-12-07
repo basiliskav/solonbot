@@ -191,12 +191,14 @@ const migrations: Migration[] = [
         is_public BOOLEAN NOT NULL DEFAULT FALSE,
         queries JSONB,
         mutations JSONB,
+        headers JSONB,
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       )
     `);
     // Existing databases may be missing these columns or have the old schema.
     await client.query(`ALTER TABLE pages ADD COLUMN IF NOT EXISTS queries JSONB`);
     await client.query(`ALTER TABLE pages ADD COLUMN IF NOT EXISTS mutations JSONB`);
+    await client.query(`ALTER TABLE pages ADD COLUMN IF NOT EXISTS headers JSONB`);
     await client.query(`ALTER TABLE pages ADD COLUMN IF NOT EXISTS version INTEGER NOT NULL DEFAULT 1`);
     await client.query(`ALTER TABLE pages DROP COLUMN IF EXISTS updated_at`);
     // Drop the old unique constraint on path alone and replace it with a composite
@@ -261,6 +263,35 @@ const migrations: Migration[] = [
       SELECT 0
       WHERE NOT EXISTS (SELECT 1 FROM schema_version)
     `);
+  },
+
+  // Migration 1: the persistent file store. The bytes live on disk under
+  // /app/data/files/<id> (see src/stored-files.ts); this table only holds the
+  // metadata, so a database restore does not bring the files back.
+  async (client) => {
+    await client.query(`
+      CREATE TABLE stored_files (
+        id SERIAL PRIMARY KEY,
+        filename TEXT NOT NULL,
+        mimetype TEXT NOT NULL,
+        size BIGINT NOT NULL,
+        description TEXT NOT NULL DEFAULT '',
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )
+    `);
+  },
+
+  // Migration 2: the id becomes an application-generated ShortUUID, so that a
+  // /files/<id> URL cannot be enumerated. The application inserts the id, so
+  // the SERIAL column is replaced by a plain TEXT column. The integer ids of
+  // existing rows are kept as text ("12"), which is why the column is altered
+  // rather than replaced: the id is also the name of the file on disk, and
+  // renaming those is out of scope here. The default goes first because it is
+  // what depends on the sequence; once it is gone, the sequence can be dropped.
+  async (client) => {
+    await client.query("ALTER TABLE stored_files ALTER COLUMN id DROP DEFAULT");
+    await client.query("ALTER TABLE stored_files ALTER COLUMN id TYPE TEXT");
+    await client.query("DROP SEQUENCE stored_files_id_seq");
   },
 ];
 

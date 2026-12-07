@@ -41,6 +41,7 @@ import type { ScriptResult } from "./script-runner.js";
 
 const INSTRUCTIONS_MAX_LENGTH = 5000;
 const CHANGELOG_MAX_LINES = 20;
+const GIT_LOOKUP_TIMEOUT_MS = 10_000;
 
 function shortHash(hash: string): string {
   return hash.slice(0, 7);
@@ -73,9 +74,60 @@ function gitInstalledMarkerPath(pluginName: string, pluginsDir: string): string 
   return path.join(pluginsDir, GIT_INSTALLED_DIR_NAME, pluginName);
 }
 
-function writeGitInstalledMarker(pluginName: string): void {
+// Strip credentials from a git URL before it is stored or returned. The value
+// reaches the browser and the agent, so it must never carry one. URL-form
+// values are parsed rather than matched with a regular expression, because
+// percent-encoded or empty user names are easy to get wrong that way. For
+// http(s) the user name is removed along with the password, since tokens are
+// often put in the user name slot; other schemes keep the user name so an
+// ssh://git@host/x URL stays copyable. The query string and fragment are
+// dropped as well, because tokens are also passed as query parameters and a
+// repository URL needs neither. SCP-like values (git@host:path) cannot be
+// parsed as URLs and have no slot for a password, so they are kept as they
+// are. Anything else yields an empty string, which the caller reports as an
+// unknown repository: that covers a value that fails to parse, where the
+// credentials could not reliably be found, and values that are neither a URL
+// nor an SCP-style remote, such as a remote helper (ext::sh -c ...) or a
+// credential-bearing URL wrapped in one (foo::https://user:token@host/x).
+// The name is that of the plugin the URL belongs to, or null for a URL passed
+// to install, whose plugin is not known until the clone has been inspected.
+export function sanitizeGitUrl(pluginName: string | null, url: string): string {
+  const trimmed = url.trim();
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed)) {
+    return sanitizeUrlFormGitUrl(pluginName, trimmed);
+  }
+  return SCP_STYLE_REMOTE.test(trimmed) ? trimmed : "";
+}
+
+const SCP_STYLE_REMOTE = /^[A-Za-z0-9._-]+@[A-Za-z0-9.-]+:(?!:)\S+$/;
+
+function sanitizeUrlFormGitUrl(pluginName: string | null, url: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    // The URL is deliberately left out of the message: a value that failed to
+    // parse is exactly the one whose credentials could not be stripped.
+    console.warn(
+      pluginName === null
+        ? "[stavrobot-plugin-runner] Could not parse the git URL passed to install; treating it as unknown"
+        : `[stavrobot-plugin-runner] Could not parse the git URL of plugin "${pluginName}"; recording no repository for it`
+    );
+    return "";
+  }
+
+  if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+    parsed.username = "";
+  }
+  parsed.password = "";
+  parsed.search = "";
+  parsed.hash = "";
+  return parsed.toString();
+}
+
+function writeGitInstalledMarker(pluginName: string, repository: string): void {
   fs.mkdirSync(GIT_INSTALLED_DIR, { recursive: true, mode: 0o755 });
-  fs.writeFileSync(gitInstalledMarkerPath(pluginName, PLUGINS_DIR), "");
+  fs.writeFileSync(gitInstalledMarkerPath(pluginName, PLUGINS_DIR), repository);
 }
 
 function removeGitInstalledMarker(pluginName: string, pluginsDir: string = PLUGINS_DIR): void {
@@ -114,6 +166,75 @@ export function isEditable(pluginName: string, pluginsDir: string = PLUGINS_DIR)
   return !fs.existsSync(gitInstalledMarkerPath(pluginName, pluginsDir));
 }
 
+// The repository a git-installed plugin was installed from. The marker file is
+// the source of truth rather than the checkout's .git/config, because the
+// marker is root-owned and .git/config belongs to the plugin user, which
+// could point it at anything. Returns undefined for editable plugins and for
+// git-installed plugins whose marker holds no URL.
+export function getGitRepository(pluginName: string, pluginsDir: string = PLUGINS_DIR): string | undefined {
+  const markerPath = gitInstalledMarkerPath(pluginName, pluginsDir);
+  if (!fs.existsSync(markerPath)) {
+    return undefined;
+  }
+  const repository = fs.readFileSync(markerPath, "utf-8").trim();
+  return repository === "" ? undefined : repository;
+}
+
+// Fill in the repository URL for markers that were written before the marker
+// recorded one. This reads .git/config exactly once per plugin, as the
+// plugin's own user for the reasons given on runPluginGit; from then on the
+// root-owned marker is what gets read. A failure leaves the marker empty, so
+// the plugin simply reports no repository and the next startup tries again.
+// the plugin simply reports no repository and the next startup tries again.
+// Only the git lookup is allowed to fail per plugin. The plugin user controls
+// .git/config and can make git block, for instance on an include.path that
+// points at a FIFO, so the lookup has a timeout: without one a single plugin
+// could stop the runner from ever starting.
+export function backfillGitRepositories(
+  pluginsDir: string = PLUGINS_DIR,
+  lookupTimeoutMs: number = GIT_LOOKUP_TIMEOUT_MS,
+): void {
+  const markerDir = path.join(pluginsDir, GIT_INSTALLED_DIR_NAME);
+
+  let markerNames: string[];
+  try {
+    markerNames = fs.readdirSync(markerDir);
+  } catch (error) {
+    // A missing marker directory only means no plugin is git-installed.
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      return;
+    }
+    throw error;
+  }
+
+  for (const markerName of markerNames) {
+    const markerPath = path.join(markerDir, markerName);
+    if (fs.readFileSync(markerPath, "utf-8").trim() !== "") {
+      continue;
+    }
+
+    const pluginDir = path.join(pluginsDir, markerName);
+    if (!fs.existsSync(pluginDir)) {
+      continue;
+    }
+
+    try {
+      const repository = sanitizeGitUrl(
+        markerName,
+        runPluginGit(markerName, pluginDir, ["remote", "get-url", "origin"], lookupTimeoutMs)
+      );
+      fs.writeFileSync(markerPath, repository);
+      console.log(`[stavrobot-plugin-runner] Recorded repository for plugin "${markerName}": ${repository}`);
+    } catch (error) {
+      const timedOut = (error as NodeJS.ErrnoException).code === "ETIMEDOUT";
+      const message = timedOut
+        ? `git remote get-url did not finish within ${lookupTimeoutMs / 1000} seconds`
+        : (error instanceof Error ? error.message : String(error));
+      console.warn(`[stavrobot-plugin-runner] Could not read the repository of plugin "${markerName}": ${message}`);
+    }
+  }
+}
+
 // Run git on an existing plugin checkout as the plugin's own user. The plugin
 // user owns .git/config, so settings such as core.fsmonitor or core.sshCommand
 // in it would run arbitrary commands, and they must not run as root in this
@@ -121,14 +242,21 @@ export function isEditable(pluginName: string, pluginsDir: string = PLUGINS_DIR)
 // config, so HOME points at the plugin's own cache directory and the rest of
 // the runner's environment (root's HOME included) is withheld. The checkout is
 // owned by the plugin user, which is also what makes git accept it without a
-// safe.directory wildcard.
-function runPluginGit(pluginName: string, pluginDir: string, args: string[]): string {
+// safe.directory wildcard. The timeout is optional and only the startup
+// backfill sets it: the other callers run a full fetch or reset, which can
+// legitimately take long, whereas the backfill must never hold up startup.
+function runPluginGit(
+  pluginName: string,
+  pluginDir: string,
+  args: string[],
+  timeoutMs?: number,
+): string {
   const { uid, gid } = getPluginUserIds(pluginName);
   const env: NodeJS.ProcessEnv = {
     PATH: process.env["PATH"],
     HOME: `/cache/${pluginName}/home`,
   };
-  return execFileSync("git", ["-C", pluginDir, ...args], { uid, gid, env }).toString();
+  return execFileSync("git", ["-C", pluginDir, ...args], { uid, gid, env, timeout: timeoutMs }).toString();
 }
 
 // Backfill markers for plugins that were git-installed before marker files
@@ -176,6 +304,8 @@ export function migrateGitInstalledMarkers(pluginsDir: string = PLUGINS_DIR): vo
     }
 
     if (fs.existsSync(path.join(bundleDir, ".git"))) {
+      // Left empty here; backfillGitRepositories reads the URL from the
+      // checkout on the same startup.
       fs.writeFileSync(path.join(tempMarkerDir, entryName), "");
       console.log(`[stavrobot-plugin-runner] Marked plugin "${entryName}" as git-installed`);
     }
@@ -590,11 +720,30 @@ export async function handleInstall(
     return;
   }
 
-  const url = (parsed as Record<string, unknown>)["url"] as string;
+  const rawUrl = (parsed as Record<string, unknown>)["url"] as string;
 
-  if (!isGitUrlSchemeAllowed(url)) {
+  if (!isGitUrlSchemeAllowed(rawUrl)) {
     response.writeHead(400, { "Content-Type": "application/json" });
     response.end(JSON.stringify({ error: "Invalid URL scheme. Only https, http, git, and ssh URLs are supported." }));
+    return;
+  }
+
+  // From here on the sanitized URL is the safe stand-in for the raw one: it
+  // is what gets logged, what the checkout's origin is reset to, and what
+  // replaces the raw URL wherever a clone failure repeats it. A URL that
+  // cannot be sanitized has no such stand-in, so it is refused before git
+  // ever sees it. The clone itself still needs the raw URL, because a
+  // credential in it is what gets a private repository.
+  const url = sanitizeGitUrl(null, rawUrl);
+  if (url === "") {
+    response.writeHead(400, { "Content-Type": "application/json" });
+    response.end(
+      JSON.stringify({
+        error:
+          "Invalid URL: it could not be parsed, so any credentials in it could not be removed. " +
+          "Use an http, https, git or ssh URL, or git@host:path.",
+      })
+    );
     return;
   }
 
@@ -603,11 +752,33 @@ export async function handleInstall(
   // without crossing filesystem boundaries (which would cause EXDEV).
   const tempDir = path.join(PLUGINS_DIR, `.tmp-install-${Date.now()}-${Math.random().toString(36).slice(2)}`);
 
+  // The directory is created here, with mode 0700, before git writes into it.
+  // The clone's .git/config holds the raw URL with its credential, and git
+  // would otherwise create the directory itself with permissions that let the
+  // other plugin users read that file until the directory is chmodded below.
+  fs.mkdirSync(tempDir, { mode: 0o700 });
+
   try {
     console.log(`[stavrobot-plugin-runner] Cloning ${url} to ${tempDir}`);
-    execFileSync("git", ["clone", "--", url, tempDir]);
+    // With stdio piped, git's stderr is captured rather than copied straight
+    // to the container's log, where it could repeat the URL with its
+    // credential. It is logged only in the catch below, after the raw URL
+    // in it has been replaced by the sanitized one.
+    execFileSync("git", ["clone", "--", rawUrl, tempDir], { stdio: "pipe" });
+
+    // This is the one git command that runs as root on a checkout after the
+    // clone, which is otherwise never done. It is safe only because this is
+    // not a plugin-owned checkout yet: the directory was created a moment ago
+    // and only git has written to it, and a repository cannot ship a .git
+    // directory for git clone to copy, so there is no plugin-controlled
+    // config here for git to read. The credential is removed from .git/config
+    // now, before the plugin user owns anything and before the init script
+    // runs, and a failure is cleaned up with the failed clone.
+    if (url !== rawUrl) {
+      execFileSync("git", ["-C", tempDir, "remote", "set-url", "origin", url], { stdio: "pipe" });
+    }
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
+    const message = (error instanceof Error ? error.message : String(error)).split(rawUrl).join(url);
     console.error(`[stavrobot-plugin-runner] Clone failed: ${message}`);
     fs.rmSync(tempDir, { recursive: true, force: true });
     response.writeHead(400, { "Content-Type": "application/json" });
@@ -663,8 +834,9 @@ export async function handleInstall(
     fs.rmSync(tempDir, { recursive: true, force: true });
   }
 
-  // The clone is in place, so it is now a git-installed plugin.
-  writeGitInstalledMarker(pluginName);
+  // The clone is in place, so it is now a git-installed plugin. The marker
+  // records where it came from, without credentials so it can be shown.
+  writeGitInstalledMarker(pluginName, url);
 
   // A new plugin starts with every tool allowed. Writing the file now, rather
   // than leaving it to the migration, keeps the migration from ever adopting
