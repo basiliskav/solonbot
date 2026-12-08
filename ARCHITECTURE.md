@@ -740,11 +740,21 @@ calls like it for a while. The first plugin to use this is the sysadmin plugin, 
   belong to them.
 - **Pending requests.** A call with no matching grant becomes a pending request. The
   request is kept in memory only, so a restart forgets it and the agent has to ask
-  again. Each request gets its own random secret, 32 random bytes written as 64 hex
-  characters, separate from its id and also in memory only. The secret is what lets
+  again. Each request gets its own random secret, separate from its id and also in
+  memory only. The secret is 10 characters drawn uniformly at random with
+  `crypto.randomInt` from the base58 alphabet
+  (`123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz`), about 58 bits.
+  That is enough because the secret cannot be worked out offline: the only
+  attack is guessing it online. Each guess is checked against every pending
+  request at once, whether it reaches `/api/approvals/request` or
+  `/api/approvals/approve`, so one guess is one try against all pending secrets
+  and not one try per request, and a wrong guess approves nothing. Request ids
+  are unrelated to the secret and stay 16-byte hex. The secret is what lets
   the owner approve the call on the web (see "Approvals page and endpoints"), and it
-  leaves the process only inside the link of the notification. It is not in the list
-  of pending requests, not in any log line, not in any error text and not in any
+  leaves the process only inside the link of the notification, except that the app
+  also passes it to the Signal bridge, in the private `approvalSecret` field of the
+  `/send` request by which the app sends a complete Signal notification (see
+  "Approving by a reaction on Signal"). It is not in the list of pending requests, not in any log line, not in any error text and not in any
   message to the agent. When a notification fails, the reason the transport gives is
   sent to the agent with the secret cut out, because a transport's error message can
   echo the message it could not send. There is at most one pending request per plugin, tool and scope. A second
@@ -881,6 +891,16 @@ calls like it for a while. The first plugin to use this is the sysadmin plugin, 
   longer pending, the buttons are removed. When the grants file cannot be read or
   written, the callback is answered with the error and the buttons stay, so the owner
   can tap again after repairing the file.
+- **Signal reactions.** On Signal the owner approves by reacting to the notification
+  instead. The message names the reaction for each duration. The secret is in the link
+  of the message, where the owner reads it, and the app also passes it to the Signal
+  bridge in the `approvalSecret` field of the bridge's `/send` request, so that the
+  bridge can approve the request on a reaction. The legend and the secret are sent only
+  with a complete message, for the reason the Telegram buttons have, and only when the
+  text with the legend is at most 2000 UTF-8 bytes (see "Approving by a reaction on
+  Signal"). `always` stays on the link. The checks the bridge makes on a
+  reaction, and the reaction it sends back with the outcome, are in "Approving by a
+  reaction on Signal".
 - **Why the web approval needs a secret.** The agent can publish pages with
   `manage_pages`, and they are served at `/pages/...`, on the same origin as the web
   interface and the API. Authentication is HTTP Basic, which the browser attaches to
@@ -891,7 +911,13 @@ calls like it for a while. The first plugin to use this is the sysadmin plugin, 
   could approve its own call by publishing a page whose script sends the approval as
   soon as the owner opens it. The secret of the request is the one thing such a
   script cannot read, because it is given only to the owner, inside the notification
-  message, and is shown nowhere else.
+  message, and is shown nowhere else. On Signal, the app also passes the secret to
+  the Signal bridge, in the `approvalSecret` field of the `/send` request by which the
+  app has the bridge send the notification. The bridge uses it only to approve the
+  request when the owner reacts to that message, and only when the notification is
+  complete and fits an inline Signal message. For an oversized notification the app
+  sends the full text, with its link, but withholds `approvalSecret`, so a reaction
+  to that message does nothing and the owner approves through the link.
 - **What the secret does not stop.** The secret separates the owner's approval from a
   script on an agent page. It does not isolate agent pages from the owner's session.
   Until they are isolated (a sandbox header or a separate origin), a script on such a
@@ -959,8 +985,18 @@ calls like it for a while. The first plugin to use this is the sysadmin plugin, 
     the link with the secret, and without the redaction it would reach the agent
     with the owner's answer. The redaction replaces the secret in any
     `/approvals#<secret>` with `[removed]`. It does not depend on the host name.
-    It matches any run of hex characters after the fragment, not only 64, so that
-    a secret a channel cut, or a mail program broke over lines, is still taken out.
+    It matches any unbroken run of base58 characters after the fragment, not only
+    10, so that a secret a channel cut is still taken out in full. The run must be
+    unbroken on purpose, and redaction stops at the first character outside the
+    alphabet, such as a space or a line break. The alphabet is letters and
+    digits, so it overlaps ordinary words, and a pattern that bridged white
+    space, line breaks or the ">" of a quoted mail line would also take the
+    words that follow the link on the next line or after a space. The earlier
+    64-character hexadecimal secret needed that bridging, because a mail
+    program could wrap it. The cost of the unbroken rule is that a secret with
+    a space or a line break inside it is redacted only up to that break. The
+    secret is ten characters and the link is the last line of the message, so
+    this is accepted.
   - Revoking needs no secret. A revoke only removes access, so a page acting as the
     owner can do no more than take approvals away.
   - `GET /api/approvals` returns `{ pending, grants }`. A pending request holds `id`,
@@ -1548,7 +1584,9 @@ message that carries `groupInfo` is routed by the group ID, with `participant` s
 individual sender (`{ id, name }`) and `senderLabel` set to the group name. Outside a
 group, the sender is the individual's phone number or, when no phone number is present
 (e.g. phone number privacy is enabled), their UUID; `senderLabel` is the profile name.
-Messages with neither text nor attachments are skipped.
+Messages with neither text nor attachments are skipped. A message that carries a reaction
+is handled before all of this (see "Approving by a reaction on Signal") and is never sent to
+`/chat`.
 
 The bridge sets `addressedToBot` when a mention or the quoted author matches the event's
 `account`, which is the bot's own number. Each mention placeholder (`U+FFFC`) in the text
@@ -1562,12 +1600,20 @@ of its own, nor to a message whose own text starts with `/`, so commands still m
 Message text and the agent response are logged by length only.
 
 Outbound: `POST /send` accepts `{ recipient, message?, attachment?, attachmentFilename?,
-plainText? }`. By default the bridge converts the message's Markdown to plain text with
-styles. With `plainText: true` it sends the text unchanged, which the app uses for
-approval requests (see "Approvals") because their text holds parameter values an agent
-supplied. A `plainText` that is not a boolean is answered with 400. The bridge must be
-built from the same version as the app, because an older bridge does not know the flag
+plainText?, approvalSecret? }`. By default the bridge converts the message's Markdown to
+plain text with styles. With `plainText: true` it sends the text unchanged, which the app
+uses for approval requests (see "Approvals") because their text holds parameter values an
+agent supplied. A `plainText` that is not a boolean is answered with 400. The bridge must
+be built from the same version as the app, because an older bridge does not know the flag
 and converts the message.
+`approvalSecret` is the secret of the approval request the message is the notification of
+(see "Approving by a reaction on Signal"), and is sent only with a notification that shows
+the whole call and fits an inline Signal message. A value that is not a string,
+including an explicit `null`, is answered with 400. The bridge does not log
+it. After signal-cli confirms a send, the bridge reads the timestamp of the sent message
+from `result.timestamp` of the `send` call and, when `approvalSecret` was given, keeps a
+map in memory from that timestamp to the recipient and the secret. The map holds the last
+100 entries and is lost when the bridge restarts.
 A recipient that is an E.164 phone number (`+` followed by digits) or a UUID is addressed
 with signal-cli's `recipient` list; anything else is treated as a base64 group ID and
 addressed with the `groupId` parameter. `POST /typing` accepts `{ recipient, stop? }` and
@@ -1575,6 +1621,51 @@ calls signal-cli's `sendTyping` with the same recipient classification, passing 
 clear the indicator. The bridge server stays single-threaded, so the `sendTyping` call
 uses a 3 s connection timeout to keep a slow typing request from delaying `/send`.
 `POST /challenge` supplies a captcha token when Signal rate-limits the account.
+
+### Approving by a reaction on Signal
+
+Signal has no buttons, so on Signal the owner can approve a pending request by reacting to
+its notification. The app and the bridge share the work:
+
+- The app (`src/approval-notifier.ts`) sends the notification with `plainText` and, only
+  when the message is complete (the same rule as the Telegram buttons: the whole call is
+  shown), adds one line naming the reaction for each duration and sends the secret in the
+  `approvalSecret` field of `/send`. The three reactions, compared after U+FE0F is
+  stripped, are `👍` for `once`, `🕐` for `hour` and `📅` for `day`. `always` is not
+  available as a reaction; the owner approves it through the link. An incomplete message
+  has no reaction line and no `approvalSecret`, and so does a complete one whose text
+  with the reaction line is longer than 2000 UTF-8 bytes: signal-cli 0.14.5 moves the
+  text of a longer message out of the inline body, and a reaction to it cannot be
+  matched to the message the bridge sent. The app withholds `approvalSecret` for such
+  a notification, so a reaction to it does nothing, but still sends the whole text with
+  its link, which Signal delivers as a long message, so the owner can still approve
+  through the link. The lock on the bridge's map is held only for the map itself, never
+  during a call to signal-cli or the app, and an approval removes its entry with a
+  removal that tolerates the entry being gone, because the 100-entry bound can evict
+  it while the approval request is in flight.
+- For an inbound message whose `dataMessage.reaction` is an object, the bridge acts only
+  when all of these hold, and otherwise logs the reason and ignores the event:
+  - `dataMessage` has no `groupInfo`.
+  - The event's `account` (the bot's number) equals `targetAuthorNumber`,
+    `targetAuthorUuid` or `targetAuthor` of the reaction, so the reacted message is the
+    bot's own.
+  - `targetSentTimestamp` is a key of the map above.
+  - `sourceNumber` or `sourceUuid` of the envelope equals the recipient stored with that
+    timestamp.
+  - `isRemove` is not true.
+  - The emoji, after U+FE0F is stripped, is one of the three above.
+- Then the bridge POSTs `{ secret, duration }` to `app:3000/api/approvals/approve` with a
+  JSON content type and its own Basic auth, the same as for `/chat`. No new endpoint is
+  involved and the secret is the only credential, so a reaction cannot be turned into an
+  approval by a timestamp or a request ID alone.
+- A `200` makes the bridge send a `✅` reaction on the notification and a `404` a `❌`
+  one (the request is no longer waiting), both with signal-cli's `sendReaction`, with
+  `recipient` set to the stored recipient, `targetAuthor` to the bot's number and
+  `targetTimestamp` to the notification's timestamp. In both cases the map entry is
+  dropped, so one reaction approves at most once. Any other status or a failed request
+  is logged and leaves the entry in place, so the owner can react again after the fault
+  is fixed. Removing a reaction, a reaction that denies, and a reaction in WhatsApp or
+  email are not supported.
 
 ---
 
