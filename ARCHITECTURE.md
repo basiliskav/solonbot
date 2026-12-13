@@ -106,6 +106,9 @@ treated as the owner. Non-owner messages are always queued.
 A message with one or more attachments is never steered, because a steered message
 carries text only and the files would be lost. It is queued and runs as its own turn
 with its attachments, even when its sender would otherwise qualify for steering.
+A message that carries per-turn extra tools (`extraTools` on `enqueueMessage`) is
+never steered either. The tools belong to the single `handlePrompt` call for that
+message, and the steering path never reaches `handlePrompt`, so they would be lost.
 
 Steering additionally requires `agent.state.isStreaming`, so a turn only accepts a
 steered message while a Pi run is actually in flight. The queue's `processing` flag
@@ -253,6 +256,16 @@ to the main agent through their final text response (see "Subagent reports" belo
 list, update, and delete its own cron entries. Ownership is taken from the turn context,
 so passing `agent_id` is rejected for subagents. Only the main agent sees all entries and
 can create or reassign an entry for any agent.
+
+### Per-turn extra tools
+A caller of `enqueueMessage` can pass `extraTools` to give the agent additional tools for
+that one message. The queue stores them on the `QueueEntry`, so a retry (which re-queues
+a copy of the entry) runs with the same tools, and hands them to `handlePrompt`.
+`handlePrompt` appends them to `agent.state.tools` after the subagent filter, so a
+subagent's `allowed_tools` cannot drop them, and wraps each one in
+`wrapToolWithLogging()` like every other tool. The outer `finally` restores the full tool
+list on every exit path, exactly as it does for a filtered subagent list. A message
+without extra tools leaves the tool list untouched.
 
 ### Subagent reports
 When a subagent turn ends successfully, `processQueue` (`src/queue.ts`) forwards the
@@ -1363,8 +1376,12 @@ to the endpoint (as `reasoning_effort` for `openai-completions`). It is ignored 
   - `[signal]` — enables Signal bridge integration (separate Docker profile).
   - The bot channel has no section. It is always registered and works only when
     `publicHostname` is an `https` URL; see "Bot channel".
-  - `[openaiApi]` — enables the OpenAI-compatible API routes below. `token` must be a
-    non-empty string.
+  - `[openaiApi]` — enables the OpenAI-compatible API routes below.
+    `[openaiApi.tokens]` maps each device name to its own non-empty token; the
+    name of the token a request presents is that request's client name. Startup
+    fails on the old single `token` key, an empty or missing table, a non-string
+    or empty token, or two devices that share a token. Errors never contain a
+    token value.
 
 ---
 
@@ -1373,20 +1390,86 @@ to the endpoint (as `reasoning_effort` for `openai-completions`). It is ignored 
 Two routes let an OpenAI Chat Completions client talk to the main agent. The
 first client is the Even Realities G2 glasses, which cannot send Basic auth, so
 the routes are public in `isPublicRoute()` and the handler checks
-`Authorization: Bearer <token>` against `[openaiApi].token` instead. The token is
-compared through sha256 digests with `timingSafeEqual`, the same approach as
-`checkBasicAuth`, and is never logged.
+`Authorization: Bearer <token>` against the `[openaiApi.tokens]` table instead.
+Every entry is compared through sha256 digests with `timingSafeEqual`, the same
+approach as `checkBasicAuth`, and the loop runs over all entries so the result
+does not depend on map order. Neither a token nor any part of one is ever
+logged. The name of the device whose token matched becomes the message's sender,
+so the owner can tell devices apart in the transcript.
 
 - `GET /v1/models` returns `{"object":"list","data":[{"id":"stavrobot","object":"model"}]}`.
-- `POST /v1/chat/completions` reads the last message with role `user` from
-  `messages`. Its `content` may be a string or an array of parts; the text parts
-  are joined with newlines. The text is enqueued with
-  `enqueueMessage(text, "openai-api")`, with no sender (the agent sees
-  `Sender: openai-api`), and the request waits for
-  the reply. The response is a non-streaming `chat.completion` object that echoes
-  the request's `model` (or `stavrobot`).
-- `"stream": true` and a last user message with no text both return `400`.
+- `POST /v1/chat/completions` normally reads the last message with role `user`
+  from `messages`. Its `content` may be a string or an array of parts; the text
+  parts are joined with newlines. `image_url` parts are decoded from base64
+  `data:` URLs, saved through `saveAttachment`, and passed to the agent as
+  `FileAttachment`s (so `handlePrompt` sends them to the model as images).
+  `input_audio` parts are decoded from their base64 `data` field, saved the same
+  way, and passed as `audio/wav` or `audio/mpeg` attachments; the agent
+  transcribes them with its own tools. The text is enqueued with
+  `enqueueMessage(text, "openai-api", <device name>)`, so the agent sees
+  `Sender: <device name>`, and the request waits for the reply. A message with at
+  least one image or audio part needs no text; `enqueueMessage` then receives
+  `undefined` as the text. The response is a non-streaming `chat.completion`
+  object that echoes the request's `model` (or `stavrobot`).
+- `"stream": true` and a request with neither text, an image, nor audio all
+  return `400`. Remote image URLs, non-image MIME types, malformed data URLs, an
+  audio format other than `wav` or `mp3`, and malformed audio base64 also return
+  `400`.
+- The route accepts request bodies up to 10 MiB, because the Visor client sends a
+  base64 image plus the whole history on every request.
 - When `[openaiApi]` is absent, both routes return `404`.
+
+### Client tools
+
+A request may carry a `tools` array of `type: "function"` tools. The endpoint
+turns each one into an `AgentTool` named `client_<name>` for that turn only and
+passes it through `enqueueMessage`'s `extraTools`, so the agent can call the
+client's tools alongside its own. Non-function tools (for example server-side web
+search) are ignored. A client tool's `execute` records the call for the response
+and returns `terminate: true`, which ends the turn once every call in the batch
+has finished; the client result comes back in a later request instead of
+continuing this turn. The tool description tells the model that the tool runs on
+the user's device and that it must end its turn and wait for the result. The
+recording is per HTTP request.
+
+If any client tool calls were recorded, the response is a `chat.completion` whose
+message has `tool_calls` (`id` = `call_<uuid>`, `type` = `function`, and the
+client's unprefixed name plus a JSON string of the arguments) and
+`finish_reason: "tool_calls"`. The message `content` is the agent's text or
+`null` when it produced none. A batch ends the turn only when every tool in it is
+a client tool (Pi requires `terminate` on every result in the batch). A batch
+that mixes client and built-in tools continues the turn, and the client calls it
+contained are still returned.
+
+The client's next request includes the assistant message with its `tool_calls` and
+one `role: "tool"` message per call. When the messages after the last assistant
+message contain a tool message, the endpoint treats the request as a continuation:
+it looks up each tool's name from the assistant message's `tool_calls` by
+`tool_call_id` (falling back to the tool message's own `name` or id), joins the
+tool results, and appends the text, images, and audio of any user message that
+follows them. That combined text is enqueued as the new user message. Otherwise
+only the last user message is used, as above. The server keeps its own history
+in both cases, so earlier messages in the request are still ignored.
+
+A client tool name is rejected with `400` if `client_<name>` does not match
+`^[a-zA-Z0-9_-]{1,64}$` or if two tools share a name, because Anthropic would
+reject the tool declaration. A present `parameters` object must be a JSON schema
+with `type: "object"`; omitting it means the tool takes no arguments. All tool
+validation runs before any attachment is saved. `tool_choice` and
+`parallel_tool_calls` are ignored: a batch ends the turn only when every tool in
+it is a client tool, so the server cannot parallelise a client call with anything
+else. The endpoint accepts base64 `data:` URLs only for JPEG, PNG, GIF, and WebP
+images (remote URLs and other image types are refused), and audio only as
+`input_audio` parts with format `wav` or `mp3`, all before anything is written to
+disk.
+
+The server's transcript records the client tool call and its
+"sent to the client" result. A later turn that no longer offers that tool still
+sends the agent's built-in tools, so the request never has tool history with an
+empty tool list. Anthropic rejects requests that contain `tool_use` or
+`tool_result` blocks and declare no tools at all, but accepts a history call to a
+tool the current request does not declare. Pi sends the current tool list on every
+request, so the historical `client_*` name itself need not be declared.
 
 Errors on these routes use the OpenAI error shape,
 `{"error": {"message", "type": "invalid_request_error"}}`.
@@ -1407,7 +1490,7 @@ requests. The request holds the HTTP connection open for the whole agent turn.
 | `"email"` | Email webhook |
 | `"bot"` | Another Stavrobot instance, through `POST /bot/message` (sender is the peer's host name) |
 | `"pebble-index"` | Pebble Index ring webhook |
-| `"openai-api"` | OpenAI-compatible chat completions endpoint |
+| `"openai-api"` | OpenAI-compatible chat completions endpoint (sender is the device name from `[openaiApi.tokens]`) |
 | `"cron"` | Scheduler |
 | `"coder"` | Coder agent callback |
 | `"plugin:<name>/<tool>"` | Async plugin tool callback |
@@ -1423,10 +1506,11 @@ main agent or a subagent. External sources that are chat channels (the channels
 with `gated` set in the channel table) go through allowlist + interlocutor lookup to
 determine the target agent. Any other source (such as `pebble-index`) routes directly to the
 main agent without those gates. Every message needs both a source and a sender, and a
-message missing either is dropped, with one exception: `openai-api` has no per-device
-identity, so it is let through
-without a sender. A senderless message is labelled with its source name, so the agent
-sees `Sender: openai-api`. `openai-api` is not a channel in the channel table
+message missing either is dropped, except `openai-api`: its sender is a device name from
+`[openaiApi.tokens]`, not an identity, so it is handled before the owner and gated checks
+(a device name must never match an owner identity or an allowlist entry) and it is let
+through even without a sender, which then falls back to the source name. The sender is the
+label, so the agent sees `Sender: <device name>`. `openai-api` is not a channel in the channel table
 (`src/channels.ts`), so it never steers a running turn and never triggers a typing indicator.
 
 ## Channels (src/channels.ts)
