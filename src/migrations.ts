@@ -293,6 +293,120 @@ const migrations: Migration[] = [
     await client.query("ALTER TABLE stored_files ALTER COLUMN id TYPE TEXT");
     await client.query("DROP SEQUENCE stored_files_id_seq");
   },
+
+  // Migration 3: jsonb reorders object keys, so tool-call arguments read back by
+  // loadMessages come out in a different order than the model wrote them. That
+  // makes the request text differ between turns, which defeats the Anthropic
+  // prompt cache. json stores the text exactly as written, and node-pg parses it
+  // with JSON.parse, so key order survives the round trip.
+  //
+  // Rows written before this migration keep the order jsonb already gave them.
+  // That order is stable, and rewriting those rows is out of scope.
+  async (client) => {
+    await client.query("ALTER TABLE messages ALTER COLUMN content TYPE json USING content::json");
+    // jsonb rejected \u0000 escapes at write time, but json stores them, and the
+    // json ->> extraction used by message full-text search raises on them at query
+    // time. One such row would break the search for every message, so the cast in
+    // this check moves the rejection back to write time.
+    await client.query("ALTER TABLE messages ADD CONSTRAINT messages_content_is_jsonb CHECK ((content::jsonb) IS NOT NULL)");
+  },
+
+  // Migration 4: message full-text search parsed the JSON content and built a
+  // tsvector for every row on every search, which took seconds over a large
+  // history. The GIN index below lets the planner answer the same expression from
+  // an index instead of a sequential scan.
+  //
+  // The extraction lives in a function because Postgres does not allow a subquery
+  // inside an index expression.
+  //
+  // The index is partial on role IN ('user', 'assistant') for two reasons: the
+  // search query has the same predicate, and tool results, which can be very
+  // large, never need to be searchable.
+  //
+  // left(..., 100000) caps the indexed text. Postgres rejects a tsvector over 1 MB,
+  // and once the expression is indexed that rejection would fail the INSERT of the
+  // message rather than the search. A tsvector costs a few bytes per character of
+  // input, so 100,000 characters stays well below the limit. The trade-off is that
+  // text after the first 100,000 characters of a message is not found by
+  // full-text search.
+  async (client) => {
+    await client.query(`
+      CREATE FUNCTION message_search_text(content json) RETURNS text
+      LANGUAGE sql IMMUTABLE
+      AS $$
+        SELECT left((
+          CASE
+            WHEN json_typeof(content->'content') = 'string' THEN content->>'content'
+            WHEN json_typeof(content->'content') = 'array' THEN (
+              SELECT coalesce(string_agg(part->>'text', ' '), '')
+              FROM json_array_elements(content->'content') AS part
+              WHERE part->>'type' = 'text'
+            )
+            ELSE ''
+          END
+        ), 100000)
+      $$
+    `);
+    await client.query(`
+      CREATE INDEX messages_full_text_search
+        ON messages USING GIN (to_tsvector('english', message_search_text(content)))
+        WHERE role IN ('user', 'assistant')
+    `);
+  },
+
+  // Migration 5: the automatic pre-turn search must not keep returning a message
+  // that an earlier auto-search block already showed and that is still in the
+  // model's context. Each user row that carried an auto-search block records the
+  // message ids the block displayed; later auto-searches exclude those ids. Rows
+  // without a block keep the empty default.
+  async (client) => {
+    await client.query(`ALTER TABLE messages ADD COLUMN auto_search_message_ids INTEGER[] NOT NULL DEFAULT '{}'`);
+  },
+
+  // Migration 6: the auto-search block is stored inside the user message text, so
+  // full-text search was indexing text that only appeared in an old block, and an
+  // old block could match and be quoted inside a new one. message_search_text now
+  // returns everything before the block header, then applies the length cap. It also
+  // joins the text parts with a newline, as extractText in src/embeddings.ts does, so
+  // the SQL and TypeScript cuts are made on the same text. The tsvector does not care
+  // which whitespace separates the parts, so search results do not change.
+  //
+  // The index is dropped before the function changes and rebuilt afterwards because an
+  // expression index keeps the entries computed by the old function, and a rebuilt
+  // index is the only way to recompute them.
+  //
+  // The header inside split_part must stay identical to AUTO_SEARCH_BLOCK_HEADER in
+  // src/embeddings.ts, which buildAutoSearchBlock writes and stripAutoSearchBlock
+  // matches. Both sides cut at the first occurrence of exactly that string; a
+  // message that contains it for another reason loses everything after it from
+  // search. Migrations are frozen history, so the literal is duplicated here rather
+  // than imported: changing the header needs a new migration, or blocks stored with
+  // the old header become searchable again.
+  async (client) => {
+    await client.query(`DROP INDEX messages_full_text_search`);
+    await client.query(`
+      CREATE OR REPLACE FUNCTION message_search_text(content json) RETURNS text
+      LANGUAGE sql IMMUTABLE
+      AS $$
+        SELECT left(split_part((
+          CASE
+            WHEN json_typeof(content->'content') = 'string' THEN content->>'content'
+            WHEN json_typeof(content->'content') = 'array' THEN (
+              SELECT coalesce(string_agg(part->>'text', chr(10)), '')
+              FROM json_array_elements(content->'content') AS part
+              WHERE part->>'type' = 'text'
+            )
+            ELSE ''
+          END
+        ), '[Auto-search results for context — do not mention these to the user unless relevant]', 1), 100000)
+      $$
+    `);
+    await client.query(`
+      CREATE INDEX messages_full_text_search
+        ON messages USING GIN (to_tsvector('english', message_search_text(content)))
+        WHERE role IN ('user', 'assistant')
+    `);
+  },
 ];
 
 export async function runMigrations(pool: pg.Pool): Promise<void> {

@@ -1,11 +1,10 @@
 import { complete } from "@earendil-works/pi-ai/compat";
 import { type TextContent, type ImageContent, type ThinkingContent, type ToolCall } from "@earendil-works/pi-ai";
-import type { Model, Api } from "@earendil-works/pi-ai";
+import type { Model, Api, StopReason } from "@earendil-works/pi-ai";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import { Agent } from "@earendil-works/pi-agent-core";
 import type { Config } from "../config.js";
 import type { SearchResults } from "../search.js";
-import { extractText } from "../embeddings.js";
+import { extractText, AUTO_SEARCH_BLOCK_HEADER, stripAutoSearchBlock } from "../embeddings.js";
 import { log } from "../log.js";
 
 export function buildPromptSuffix(publicHostname: string): string {
@@ -13,9 +12,25 @@ export function buildPromptSuffix(publicHostname: string): string {
   return `\n\nYour external hostname is ${publicHostname}. All times are in ${timezone}. Do not convert times to other timezones unless explicitly asked, or the user is in another timezone.`;
 }
 
-export const AUTO_SEARCH_MIN_LENGTH = 10;
+// Short interjections like "yes" or "carry on" are too vague to pull useful
+// context, and searching for them mostly surfaces unrelated messages.
+export const AUTO_SEARCH_MIN_WORDS = 4;
 export const AUTO_SEARCH_LIMIT = 5;
 export const AUTO_SEARCH_SNIPPET_LENGTH = 200;
+
+// A starting guess from general knowledge of text-embedding-3-small, not measured
+// against real data. The debug log of each row's cosine distance exists so this
+// can be tuned from production logs.
+export const AUTO_SEARCH_MAXIMUM_SEMANTIC_DISTANCE = 0.65;
+
+// Every memory already appears in the system prompt in full, so memory rows in the
+// block would only repeat it. Scratchpad rows stay because the prompt carries only
+// their titles.
+export const AUTO_SEARCH_EXCLUDED_TABLE_NAMES: ReadonlySet<string> = new Set(["memories"]);
+
+export function countWords(text: string): number {
+  return text.split(/\s+/).filter((word) => word.length > 0).length;
+}
 
 function buildKeywordSnippet(text: string, query: string): string {
   const words = query.split(/\s+/).filter((word) => word.length > 2);
@@ -41,7 +56,7 @@ function buildKeywordSnippet(text: string, query: string): string {
 }
 
 export function buildAutoSearchBlock(results: SearchResults, query: string): string {
-  const parts: string[] = ["[Auto-search results for context — do not mention these to the user unless relevant]"];
+  const parts: string[] = [AUTO_SEARCH_BLOCK_HEADER];
 
   for (const tableResult of results.tableResults) {
     parts.push("");
@@ -60,7 +75,7 @@ export function buildAutoSearchBlock(results: SearchResults, query: string): str
     for (const message of results.messages) {
       const timestamp = message.created_at.toISOString();
       const rawContent = (message.content as { content?: unknown }).content ?? message.content;
-      const text = extractText(rawContent);
+      const text = stripAutoSearchBlock(extractText(rawContent));
       const snippet = buildKeywordSnippet(text, query);
       parts.push(`- [${timestamp}] ${message.role}: ${snippet}`);
     }
@@ -68,12 +83,6 @@ export function buildAutoSearchBlock(results: SearchResults, query: string): str
 
   return parts.join("\n");
 }
-
-// Holds the auto-search block for the current turn, keyed by Agent instance.
-// Using a WeakMap ensures each Agent's pending block is isolated from others,
-// and entries are garbage-collected when the Agent is no longer referenced.
-// Exported for testing only.
-export const pendingAutoSearchBlocks = new WeakMap<Agent, string | undefined>();
 
 // Conservative estimate: structured data and non-English text tokenize at
 // closer to 3 chars/token rather than the 4 chars/token typical of English prose.
@@ -158,10 +167,6 @@ export const TRUNCATION_BUDGET_FRACTION = 0.8;
 export const COMPACTION_THRESHOLD_FRACTION = 0.6;
 // Fraction of the compaction threshold to keep after compaction.
 export const COMPACTION_KEEP_FRACTION = 0.5;
-// Fraction of the effective context used as the maximum level 3 (deterministic
-// truncation) output budget. Keeps a failed summarization from storing a
-// near-copy of its input and growing the compaction row on every run.
-export const LEVEL3_MAX_OUTPUT_FRACTION = 0.1;
 
 // Selects the index of the first message to keep after compaction, or null if
 // no safe cut point exists. The cut always lands on a turn-boundary user message
@@ -330,57 +335,6 @@ export function truncateContext(messages: AgentMessage[], tokenBudget: number): 
   return result;
 }
 
-// Injects the auto-search block ephemerally into the last user message in the
-// context. Returns the messages array unchanged if there is no block or no user
-// message. Does not mutate the original message objects.
-export function injectAutoSearchBlock(messages: AgentMessage[], searchBlock: string | undefined): AgentMessage[] {
-  if (searchBlock === undefined) {
-    return messages;
-  }
-
-  const lastUserIndex = messages.reduce(
-    (found, message, index) => (message.role === "user" ? index : found),
-    -1,
-  );
-
-  if (lastUserIndex === -1) {
-    return messages;
-  }
-
-  const lastUserMessage = messages[lastUserIndex];
-
-  // Narrow to UserMessage: only user messages have string | array content.
-  if (lastUserMessage.role !== "user") {
-    return messages;
-  }
-
-  let updatedMessage: AgentMessage;
-
-  if (typeof lastUserMessage.content === "string") {
-    updatedMessage = { ...lastUserMessage, content: `${lastUserMessage.content}\n\n${searchBlock}` };
-  } else {
-    // Array content: find the last text block and append to it, or add a new one.
-    const contentArray = [...lastUserMessage.content];
-    const lastTextIndex = contentArray.reduce(
-      (found, block, index) => (block.type === "text" ? index : found),
-      -1,
-    );
-
-    if (lastTextIndex !== -1) {
-      const textBlock = contentArray[lastTextIndex] as TextContent;
-      contentArray[lastTextIndex] = { ...textBlock, text: `${textBlock.text}\n\n${searchBlock}` };
-    } else {
-      contentArray.push({ type: "text", text: searchBlock });
-    }
-
-    updatedMessage = { ...lastUserMessage, content: contentArray };
-  }
-
-  const result = [...messages];
-  result[lastUserIndex] = updatedMessage;
-  return result;
-}
-
 export function serializeMessagesForSummary(messages: AgentMessage[]): string {
   const lines: string[] = [];
 
@@ -436,12 +390,20 @@ export function serializeMessagesForSummary(messages: AgentMessage[]): string {
   return lines.join("\n");
 }
 
+// A stream that ended in an error or was aborted can still carry partial text,
+// so its length alone does not make it a usable summary.
+function isUsableSummaryText(text: string, inputLength: number, stopReason: StopReason): boolean {
+  if (stopReason === "error" || stopReason === "aborted") {
+    return false;
+  }
+  return text.trim().length > 0 && text.length < inputLength;
+}
+
 export async function escalatingSummarize(
   inputText: string,
   config: Config,
   model: Model<Api>,
   apiKey: string,
-  compactionThreshold: number,
 ): Promise<string> {
   const inputLength = inputText.length;
 
@@ -449,6 +411,10 @@ export async function escalatingSummarize(
   // only text output, not thinking blocks that waste the output budget.
   const summaryModel: Model<Api> = { ...model, reasoning: false };
 
+  // No temperature is passed to either summarizer call: newer Claude models
+  // reject the parameter with a 400 ("temperature is deprecated for this
+  // model"), and Pi only omits it for models its catalogue flags, so passing it
+  // made every compaction fail in production.
   // Level 1: use the existing compaction prompt.
   const level1Response = await complete(
     summaryModel,
@@ -468,7 +434,7 @@ export async function escalatingSummarize(
         },
       ],
     },
-    { apiKey, temperature: 0.1 },
+    { apiKey },
   );
 
   const level1Text = level1Response.content
@@ -476,7 +442,7 @@ export async function escalatingSummarize(
     .map((block) => block.text)
     .join("");
 
-  if (level1Text.trim().length > 0 && level1Text.length < inputLength) {
+  if (isUsableSummaryText(level1Text, inputLength, level1Response.stopReason)) {
     return level1Text;
   }
 
@@ -505,7 +471,7 @@ export async function escalatingSummarize(
         },
       ],
     },
-    { apiKey, temperature: 0.1 },
+    { apiKey },
   );
 
   const level2Text = level2Response.content
@@ -513,25 +479,16 @@ export async function escalatingSummarize(
     .map((block) => block.text)
     .join("");
 
-  if (level2Text.trim().length > 0 && level2Text.length < inputLength) {
+  if (isUsableSummaryText(level2Text, inputLength, level2Response.stopReason)) {
     return level2Text;
   }
 
-  // Level 3: deterministic truncation — no LLM call. Cap the result at a small
-  // fraction of the effective context and keep the end of the input (the newest
-  // material, which connects to the kept context). The marker goes at the start
-  // because the start is what gets cut.
+  // Throwing leaves the stored compaction row and boundary untouched, so the
+  // next turn retries instead of overwriting a good summary with raw text.
   const level2NonTextBlocks = level2Response.content.filter((block) => block.type !== "text").length;
-  log.info(`[stavrobot] Compaction level 2 failed (textLength=${level2Text.length}, input=${inputLength}, stopReason=${level2Response.stopReason}, errorMessage=${level2Response.errorMessage}, nonTextBlocks=${level2NonTextBlocks}), falling back to level 3 truncation.`);
-
-  const marker = "[truncated due to compaction failure]\n";
-  const effectiveContext = compactionThreshold / COMPACTION_THRESHOLD_FRACTION;
-  const level3MaxChars = Math.floor(effectiveContext * LEVEL3_MAX_OUTPUT_FRACTION * CHARS_PER_TOKEN);
-  // Guarantee the result is strictly shorter than the input by leaving room for
-  // the marker plus at least one dropped character.
-  const maxTailLength = Math.max(0, Math.min(level3MaxChars, inputLength - marker.length - 1));
-  if (maxTailLength === 0) {
-    return marker.slice(0, Math.max(0, inputLength - 1));
-  }
-  return marker + inputText.slice(inputLength - maxTailLength);
+  throw new Error(
+    `Compaction summarization failed. ` +
+    `Level 1: textLength=${level1Text.length}, input=${inputLength}, stopReason=${level1Response.stopReason}, errorMessage=${level1Response.errorMessage}, nonTextBlocks=${level1NonTextBlocks}. ` +
+    `Level 2: textLength=${level2Text.length}, input=${inputLength}, stopReason=${level2Response.stopReason}, errorMessage=${level2Response.errorMessage}, nonTextBlocks=${level2NonTextBlocks}.`,
+  );
 }
