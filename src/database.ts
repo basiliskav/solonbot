@@ -473,9 +473,11 @@ export async function saveCompaction(pool: pg.Pool, summary: string, upToMessage
   }
 }
 
-export async function loadMessages(pool: pg.Pool, agentId: number): Promise<AgentMessage[]> {
-  const compaction = await loadLatestCompaction(pool, agentId);
-
+export async function loadMessages(
+  pool: pg.Pool,
+  agentId: number,
+  compaction: Compaction | null,
+): Promise<AgentMessage[]> {
   if (compaction === null) {
     const result = await pool.query(
       "SELECT content FROM messages WHERE agent_id = $1 ORDER BY id",
@@ -518,10 +520,11 @@ export async function saveMessage(
   agentId: number,
   senderIdentityId?: number,
   senderAgentId?: number,
+  autoSearchMessageIds: number[] = [],
 ): Promise<number> {
   const result = await pool.query<{ id: number }>(
-    "INSERT INTO messages (role, content, agent_id, sender_identity_id, sender_agent_id) VALUES ($1, $2, $3, $4, $5) RETURNING id",
-    [message.role, message, agentId, senderIdentityId ?? null, senderAgentId ?? null],
+    "INSERT INTO messages (role, content, agent_id, sender_identity_id, sender_agent_id, auto_search_message_ids) VALUES ($1, $2, $3, $4, $5, $6) RETURNING id",
+    [message.role, message, agentId, senderIdentityId ?? null, senderAgentId ?? null, autoSearchMessageIds],
   );
   return result.rows[0].id;
 }
