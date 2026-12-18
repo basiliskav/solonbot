@@ -71,6 +71,7 @@ services:
     volumes:
       - ./data/main:/root/config:ro
       - ./data/plugins:/plugins
+      - ./data/scripts:/scripts
       - ./cache/plugins:/cache
     # Deliberate fork change (not in upstream): the fitness-db plugin connects to
     # Postgres directly as the restricted role fitness_plugin. Other plugins have no

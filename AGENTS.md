@@ -213,6 +213,11 @@ The self-programming feature is split across two containers:
   - `POST /configure` — set plugin configuration
   - `POST /create` — create a new empty editable plugin
   - `POST /add-mcp` — add an MCP server as a plugin
+  - `GET /scripts` — list script names
+  - `POST /scripts/read` — read a script's content with `{ name }` and return `{ content }`
+  - `POST /scripts/write` — create or replace a script with `{ name, content }`
+  - `POST /scripts/run` — run a script with `{ name, timeoutSeconds, token? }` and wait for `{ exitCode, stdout, stderr, timedOut }`
+  - `POST /scripts/delete` — remove a script, its data, its cache and its Unix user
 - **Claude Code container (`coder/`):** Python HTTP server that wraps the `claude`
   headless binary. Receives coding tasks for a specific plugin, runs as that plugin's
   user, and works in `/plugins/<plugin>/`. Posts results back to the main app via
