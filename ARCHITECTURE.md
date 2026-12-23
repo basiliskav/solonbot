@@ -16,7 +16,7 @@ arbitrary scripts in isolated Unix user accounts.
 | `plugin-runner` | `./plugin-runner` | internal:3003 | `default`, `database` | Executes plugin tools and standalone scripts |
 | `coder` | `./coder` | internal:3002 | `default` | Runs `claude -p` for plugin authoring (optional, `coder` profile) |
 | `python-runner` | `./python-runner` | internal | `default` | Executes Python snippets |
-| `pg-backup` | `pgvector/pgvector:pg17` | — | `database` | Hourly pg_dump to `./data/db-backups` |
+| `pg-backup` | `pgvector/pgvector:pg17` | — | `database` | Daily pg_dump to `./data/db-backups` |
 | `signal-bridge` | `./signal-bridge` | internal:8081 | `default` | Signal protocol bridge (optional profile) |
 
 `postgres` is only on the `database` network. `app` and `pg-backup` join it, and so
@@ -256,15 +256,19 @@ first (`ON CONFLICT (id) DO NOTHING`) so the backfill satisfies the foreign key;
 
 ### Tool filtering for subagents
 Subagents have `allowed_tools TEXT[]` and `allowed_plugins TEXT[]` in the DB.
-`filterToolsForSubagent()` wraps tool `execute` functions to enforce action-level
-restrictions (e.g. `"manage_interlocutors.list"` allows only the `list` action).
-`run_plugin_tool` visibility is controlled by `allowed_plugins`, not `allowed_tools`: the
-tool is hidden when `allowed_plugins` is empty. The actual plugin and tool allow-list
-is enforced at call time by the shared `preparePluginToolCall` and
+On every subagent turn, `buildToolAccessMap()` parses `allowed_tools` and
+`filterToolsForSubagent()` removes the tools it does not grant, wrapping tool
+`execute` functions to enforce action-level restrictions (e.g.
+`"manage_uploads.read"` allows only the `read` action). Only the tools in
+`SUBAGENT_TOOL_ALLOWLIST` (`src/agent/plugins.ts`) can be granted. `manage_agents`
+write validation uses the same set. The runtime ignores `*` and any tool outside
+that set, even if the entry names a specific action. It does not rewrite the row.
+`run_plugin_tool` visibility is controlled by `allowed_plugins`, not
+`allowed_tools`: the tool is hidden when `allowed_plugins` is empty. The actual plugin
+and tool allow-list is enforced at call time by the shared `preparePluginToolCall` and
 `runPreparedPluginTool` functions, the same way for the main agent and subagents.
-The main agent (id=1) always has `allowed_tools = '{*}'` and `allowed_plugins = '{*}'`.
-Subagents never get `send_agent_message` or `manage_scripts`, even if `allowed_tools`
-lists them. They report to the main agent through their final text response (see
+The main agent (id=1) always has `allowed_tools = '{*}'` and `allowed_plugins = '{*}'`,
+and its tool list is never filtered. Subagents report to the main agent through their final text response (see
 "Subagent reports" below).
 `manage_knowledge` is always granted to every subagent in full, regardless of
 `allowed_tools`, so each agent can keep private memories and a scratchpad.
@@ -1562,9 +1566,20 @@ public.
 ### Pages
 
 - `GET /` is the Overview (chat) page. `GET /settings` is the Settings screen, which
-  links to Config, Approvals, provider login, and the Signal captcha; the desktop
+  links to Config, Agents, Approvals, provider login, and the Signal captcha; the desktop
   sidebar reaches the same destinations directly, except Approvals, which is linked
   from the Settings screen only.
+- `GET /settings/agents` is a read-only, server-rendered page (no page script, no JSON
+  API) listing each subagent with its effective tools and plugins, contacts, cron entries,
+  last message time and system prompt. Each subagent is a native `<details>` row, collapsed
+  by default, whose header shows effective grant, contact and job counts and the relative
+  age of the last message; the exact times are in the expanded row. It shares
+  `buildToolAccessMap` and `buildPluginAccessMap` with enforcement, and runs four queries
+  whatever the number of agents. It does not ask plugin-runner whether a listed plugin is
+  installed. A granted core tool that `buildAgentTools()` does not register (for example a
+  send tool for a channel that is not configured) is listed as not available. Times are in
+  the server's time zone. On mobile it has no tab of its own and
+  keeps the Settings tab active.
 - `GET /settings/allowlist`, `GET /settings/plugins`, `GET /settings/config`,
   `GET /approvals`, `GET /login`, `GET /explorer`, and `GET /signal/captcha` serve the
   remaining pages. `GET /plugins` redirects to `/settings/plugins`.
@@ -1787,10 +1802,9 @@ so the owner can tell devices apart in the transcript.
   `enqueueMessage(text, "openai-api", <device name>)`, so the agent sees
   `Sender: <device name>`, and the request waits for the reply. A message with at
   least one image or audio part needs no text; `enqueueMessage` then receives
-  `undefined` as the text. The response is a non-streaming `chat.completion`
-  object that echoes the request's `model` (or `stavrobot`).
-- `"stream": true` and a request with neither text, an image, nor audio all
-  return `400`. Remote image URLs, non-image MIME types, malformed data URLs, an
+  `undefined` as the text. The response is a `chat.completion` object that echoes
+  the request's `model` (or `stavrobot`), or a stream of chunks (see below).
+- A request with neither text, an image, nor audio returns `400`. Remote image URLs, non-image MIME types, malformed data URLs, an
   audio format other than `wav` or `mp3`, and malformed audio base64 also return
   `400`.
 - The route accepts request bodies up to 10 MiB, because the Visor client sends a
@@ -1852,8 +1866,36 @@ request, so the historical `client_*` name itself need not be declared.
 Errors on these routes use the OpenAI error shape,
 `{"error": {"message", "type": "invalid_request_error"}}`.
 
-There is no streaming, no timeout fallback, and no de-duplication of repeated
-requests. The request holds the HTTP connection open for the whole agent turn.
+There is no timeout fallback and no de-duplication of repeated requests. The
+request holds the HTTP connection open for the whole agent turn.
+
+### Streaming
+
+With `"stream": true` the response is a `text/event-stream`, sent with
+`X-Accel-Buffering: no` so that Nginx does not buffer it. Validation and
+attachment saving happen first, so their errors keep the JSON shape and status
+codes. The headers and a `delta.role: "assistant"` chunk are sent before the
+message is enqueued. Content chunks follow, then one chunk with all recorded
+client tool calls (each with its `index`), then an empty delta with
+`finish_reason` `stop` or `tool_calls`, then `data: [DONE]`. All chunks share one
+`id`, `created`, and `model`. `stream_options` is ignored.
+
+The live text comes from an `onTextDelta` callback passed through
+`enqueueMessage` and the queue entry to `handlePrompt`, which calls it for each
+`text_delta` of a `message_update` event and marks the first delta of each
+assistant message. Thinking and tool argument deltas are not forwarded. The
+endpoint cannot subscribe to the agent itself, because the `Agent` is shared by
+all conversations and only the queue knows which turn belongs to the request.
+
+Assistant messages are separated by a blank line. A retry keeps the callback, so
+a turn that failed after sending partial text is followed by the whole new
+attempt. The queue resolves failures, aborts, and login prompts as reply text
+that was never streamed, so when the streamed text does not end with the resolved
+reply, the reply is sent as a last content chunk. An SSE comment is sent every
+15 seconds; its timer is cleared when the response closes. A client disconnect
+does not abort the turn, and later writes are skipped. An exception after the
+headers were sent produces a `data` event in the error shape and ends the
+response without `[DONE]`.
 
 ---
 
@@ -2177,6 +2219,7 @@ its notification. The app and the bridge share the work:
 | `src/stored-files-tool.ts` | `manage_stored_files` tool (save, list, get, delete) |
 | `src/allowlist.ts` | Allowlist load/save/check; email glob matching |
 | `src/approvals.ts` | Approval check before `run_plugin_tool` reaches plugin-runner; pending requests with their secrets (in memory) and grants (JSON file); `approve()` (Telegram, by request ID), `approveWithSecret()` (web, by secret) and `revoke()` |
+| `src/agents-page.ts` | `GET /settings/agents` read-only subagent page |
 | `src/approvals-page.ts` | `GET /approvals` page and the `/api/approvals` endpoints |
 | `src/approval-notifier.ts` | Text of an approval request and its delivery to the owner on one channel |
 | `src/owner-channel.ts` | Choice of the channel used to reach the owner |

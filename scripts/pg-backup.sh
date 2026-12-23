@@ -9,7 +9,9 @@ run_backup() {
 	local filename="$1"
 
 	echo "[pg-backup] Starting backup: ${filename}"
-	pg_dump | gzip >"${filename}"
+	# Bash ignores "set -e" in a function called from an "if" condition, so a failed dump
+	# has to be returned explicitly or it would be reported as complete.
+	pg_dump | gzip >"${filename}" || return 1
 	echo "[pg-backup] Backup complete: ${filename}"
 }
 
@@ -24,9 +26,9 @@ prune_backups() {
 		return
 	fi
 
-	# The 24 most recent files are always kept (one per hour for a day).
-	local hourly_keep=24
-	local hourly_cutoff=$((total - hourly_keep))
+	# The 24 most recent files are always kept, whatever their age.
+	local recent_keep=24
+	local recent_cutoff=$((total - recent_keep))
 
 	declare -A seen_years
 	declare -A seen_months
@@ -36,11 +38,12 @@ prune_backups() {
 	local monthly_count=0
 	local monthly_limit=12
 
-	# Determine which files to keep. We iterate oldest-first so that the first
-	# file seen for a given year/month/day is the oldest one for that period,
-	# which is the one we want to keep as the representative snapshot.
+	# Determine which files to keep. We iterate newest-first so that the daily and
+	# monthly limits are used up by the most recent periods. Oldest-first would keep the
+	# oldest days and months forever and delete newer ones. The newest file of each
+	# period is the one that represents it.
 	local -a keepers=()
-	for ((i = 0; i < total; i++)); do
+	for ((i = total - 1; i >= 0; i--)); do
 		local file="${files[$i]}"
 		local basename
 		basename=$(basename "${file}")
@@ -79,8 +82,8 @@ prune_backups() {
 			fi
 		fi
 
-		# Hourly rule: the 24 most recent files are always kept.
-		if [[ "${i}" -ge "${hourly_cutoff}" ]]; then
+		# Recent rule: the 24 most recent files are always kept.
+		if [[ "${i}" -ge "${recent_cutoff}" ]]; then
 			keep=true
 		fi
 
