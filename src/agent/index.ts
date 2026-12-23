@@ -556,6 +556,35 @@ export function wrapToolWithLogging(tool: AgentTool): AgentTool {
   };
 }
 
+export function buildAgentTools(config: Config, pool: pg.Pool): AgentTool[] {
+  const tools = [createExecuteSqlTool(pool), createManageKnowledgeTool(pool, () => currentAgentId), createManageCronTool(pool, () => currentAgentId), createManageScriptsTool(pool, () => currentAgentId), createRunPythonTool(), createManagePagesTool(pool), createManageUploadsTool(), createManageStoredFilesTool(pool), createSearchTool(pool, () => currentAgentId, config.embeddings), createManageFilesTool(), createManageInterlocutorsTool(pool), createManageAgentsTool(pool), createSendAgentMessageTool(pool, () => currentAgentId)];
+  tools.push(
+    createManagePluginsTool({ coderEnabled: config.coder !== undefined }),
+    createRunPluginToolTool(pool, () => currentAgentId),
+  );
+  if (config.coder !== undefined) {
+    tools.push(
+      createRequestCodingTaskTool(),
+    );
+  }
+  if (config.signal !== undefined) {
+    tools.push(createSendSignalMessageTool(pool, config));
+  }
+  if (config.telegram !== undefined) {
+    tools.push(createSendTelegramMessageTool(pool, config));
+  }
+  if (config.whatsapp !== undefined) {
+    tools.push(createSendWhatsappMessageTool(pool, config));
+  }
+  if (config.email !== undefined && config.email.smtpHost !== undefined) {
+    tools.push(createSendEmailTool(pool, config));
+  }
+  // Registered unconditionally: it needs no channel configuration of its own,
+  // and it reports an unusable set-up (an http publicHostname) as a tool error.
+  tools.push(createSendBotMessageTool(pool, config));
+  return tools;
+}
+
 export async function createAgent(config: Config, pool: pg.Pool): Promise<Agent> {
   const DEFAULT_CONTEXT_WINDOW = 200000;
   const DEFAULT_MAX_TOKENS = 8192;
@@ -590,32 +619,6 @@ export async function createAgent(config: Config, pool: pg.Pool): Promise<Agent>
   if (knownModel === undefined && config.baseUrl === undefined) {
     log.warn(`[stavrobot] Model "${config.model}" not found in provider "${config.provider}" model registry, using fallback (contextWindow=${DEFAULT_CONTEXT_WINDOW}, maxTokens=${DEFAULT_MAX_TOKENS}).`);
   }
-  const tools = [createExecuteSqlTool(pool), createManageKnowledgeTool(pool, () => currentAgentId), createManageCronTool(pool, () => currentAgentId), createManageScriptsTool(pool, () => currentAgentId), createRunPythonTool(), createManagePagesTool(pool), createManageUploadsTool(), createManageStoredFilesTool(pool), createSearchTool(pool, () => currentAgentId, config.embeddings), createManageFilesTool(), createManageInterlocutorsTool(pool), createManageAgentsTool(pool), createSendAgentMessageTool(pool, () => currentAgentId)];
-  tools.push(
-    createManagePluginsTool({ coderEnabled: config.coder !== undefined }),
-    createRunPluginToolTool(pool, () => currentAgentId),
-  );
-  if (config.coder !== undefined) {
-    tools.push(
-      createRequestCodingTaskTool(),
-    );
-  }
-  if (config.signal !== undefined) {
-    tools.push(createSendSignalMessageTool(pool, config));
-  }
-  if (config.telegram !== undefined) {
-    tools.push(createSendTelegramMessageTool(pool, config));
-  }
-  if (config.whatsapp !== undefined) {
-    tools.push(createSendWhatsappMessageTool(pool, config));
-  }
-  if (config.email !== undefined && config.email.smtpHost !== undefined) {
-    tools.push(createSendEmailTool(pool, config));
-  }
-  // Registered unconditionally: it needs no channel configuration of its own,
-  // and it reports an unusable set-up (an http publicHostname) as a tool error.
-  tools.push(createSendBotMessageTool(pool, config));
-
   const effectiveBasePrompt = (config.customPrompt !== undefined
     ? `${config.baseSystemPrompt}\n\n${config.customPrompt}`
     : config.baseSystemPrompt) + buildPromptSuffix(config.publicHostname);
@@ -644,7 +647,7 @@ export async function createAgent(config: Config, pool: pg.Pool): Promise<Agent>
       systemPrompt: effectiveBasePrompt,
       model,
       thinkingLevel: (config.thinkingLevel ?? "high") as ThinkingLevel,
-      tools: tools.map(wrapToolWithLogging),
+      tools: buildAgentTools(config, pool).map(wrapToolWithLogging),
       messages: [],
     },
     streamFn,
@@ -895,6 +898,11 @@ function extractFinalAssistantText(messages: AgentMessage[]): string {
     .join("");
 }
 
+// Receives the assistant's reply text as the model produces it.
+// startsNewMessage is true on the first delta of each assistant message, so the
+// receiver can keep separate messages apart.
+export type TextDeltaCallback = (delta: string, startsNewMessage: boolean) => void;
+
 export function handlePrompt(
   agent: Agent,
   pool: pg.Pool,
@@ -908,6 +916,7 @@ export function handlePrompt(
   onSteeredMessageDelivered?: () => void,
   extraTools?: AgentTool[],
   onUserMessageSaved?: (savedUserMessage: AgentMessage) => void,
+  onTextDelta?: TextDeltaCallback,
 ): Promise<string> {
   // The single shared Agent instance is only safe to drive one turn at a time.
   // The queue serialises turns so this re-entrancy check should never fire; if
@@ -917,7 +926,7 @@ export function handlePrompt(
     throw new Error("handlePrompt re-entered while another turn is still in progress; this is a queue bug.");
   }
   handlePromptInProgress = true;
-  return runHandlePrompt(agent, pool, userMessage, config, routing, source, attachments, savedUserMessage, participant, onSteeredMessageDelivered, extraTools, onUserMessageSaved)
+  return runHandlePrompt(agent, pool, userMessage, config, routing, source, attachments, savedUserMessage, participant, onSteeredMessageDelivered, extraTools, onUserMessageSaved, onTextDelta)
     .finally(() => {
       handlePromptInProgress = false;
     });
@@ -936,6 +945,7 @@ async function runHandlePrompt(
   onSteeredMessageDelivered?: () => void,
   extraTools?: AgentTool[],
   onUserMessageSaved?: (savedUserMessage: AgentMessage) => void,
+  onTextDelta?: TextDeltaCallback,
 ): Promise<string> {
   const { agentId, senderIdentityId, senderAgentId, senderLabel, isMainAgent } = routing;
 
@@ -1101,12 +1111,8 @@ async function runHandlePrompt(
     if (!isMainAgent) {
       const allowedTools = subagentRow?.allowedTools ?? [];
       const allowedPlugins = subagentRow?.allowedPlugins ?? [];
-      // A wildcard means all tools are allowed (should only be the main agent in practice).
-      if (!allowedTools.includes("*")) {
-        const filteredTools = filterToolsForSubagent(fullTools, allowedTools, allowedPlugins);
-        agent.state.tools = filteredTools;
-        toolsWereSwapped = true;
-      }
+      agent.state.tools = filterToolsForSubagent(fullTools, allowedTools, allowedPlugins);
+      toolsWereSwapped = true;
     }
 
     // Extra tools belong to this turn only, and they are appended after the
@@ -1179,7 +1185,16 @@ async function runHandlePrompt(
     // their turn silently.
     let sendToolCallObserved = false;
 
+    let awaitingFirstTextDelta = true;
+
     const unsubscribe = agent.subscribe((event) => {
+      if (event.type === "message_start" && event.message.role === "assistant") {
+        awaitingFirstTextDelta = true;
+      }
+      if (event.type === "message_update" && event.assistantMessageEvent.type === "text_delta") {
+        onTextDelta?.(event.assistantMessageEvent.delta, awaitingFirstTextDelta);
+        awaitingFirstTextDelta = false;
+      }
       if (event.type === "message_end") {
         const message = event.message;
         if (message.role === "assistant") {
