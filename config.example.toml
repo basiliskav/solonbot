@@ -189,7 +189,7 @@ botToken = "123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11"
 # By default the coder uses the subscription OAuth login (see README). To use an
 # Anthropic-compatible API endpoint instead, set both keys below; they are passed
 # to Claude Code as ANTHROPIC_API_KEY / ANTHROPIC_BASE_URL. Setting only one of
-# the two is a startup error. The top-level apiKey/baseUrl never affect the coder.
+# the two makes every coding task fail. The top-level apiKey/baseUrl never affect the coder.
 # The interactive OAuth login expires and must then be repeated by hand. To avoid
 # that, run `claude setup-token` and put the token in oauthToken; it is passed to
 # Claude Code as CLAUDE_CODE_OAUTH_TOKEN. It can't be combined with apiKey/baseUrl.
@@ -211,8 +211,10 @@ model = "opus"
 # bot at <publicHostname>/v1/chat/completions, using one of these tokens as the
 # API key. Each device gets its own token, and its name is what the agent sees
 # as the sender of the message. Only the last user message of each request is
-# sent to the bot. Streaming is not supported. Both routes return 404 while
-# this section is absent.
+# sent to the bot, unless the client is returning tool results. Replies are
+# streamed when the request sets "stream": true; a reverse proxy in front of the
+# app must then forward chunks without buffering them. Both routes return 404
+# while this section is absent.
 # [openaiApi.tokens]
 # glasses = "your-random-token"      # e.g. `openssl rand -hex 32`
 # watch = "another-random-token"

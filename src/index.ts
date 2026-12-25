@@ -48,11 +48,14 @@ import {
   handlePutAllowlistRequest,
 } from "./settings.js";
 import {
-  serveConfigSettingsPage,
   handleGetConfigRequest,
   handlePutConfigRequest,
+  handleGetConfigFormRequest,
+  handlePutConfigFormRequest,
 } from "./config-settings.js";
+import { serveConfigFormPage, serveConfigTextPage } from "./config-page.js";
 import { serveSignalCaptchaPage, handleSignalCaptchaSubmit } from "./signal-captcha.js";
+import { serveWhatsappPage, handleGetWhatsappRequest } from "./whatsapp-page.js";
 import { initializeWhatsApp } from "./whatsapp.js";
 import { serveHomePage } from "./home.js";
 import { serveAgentsPage } from "./agents-page.js";
@@ -1062,7 +1065,9 @@ export function createAppServer(config: Config, pool: Pool): http.Server {
     } else if (request.method === "GET" && pathname === "/settings/agents") {
       void serveAgentsPage(response, config, pool);
     } else if (request.method === "GET" && pathname === "/settings/config") {
-      serveConfigSettingsPage(response, config);
+      serveConfigFormPage(response, config);
+    } else if (request.method === "GET" && pathname === "/settings/config/text") {
+      serveConfigTextPage(response, config);
     } else if (request.method === "GET" && pathname === "/approvals") {
       serveApprovalsPage(response, config);
     } else if (request.method === "GET" && pathname === "/api/approvals") {
@@ -1081,10 +1086,18 @@ export function createAppServer(config: Config, pool: Pool): http.Server {
       handleGetAllowlistRequest(response, config);
     } else if (request.method === "PUT" && pathname === "/api/settings/allowlist") {
       void handlePutAllowlistRequest(request, response, config);
+    } else if (request.method === "GET" && pathname === "/api/settings/config/form") {
+      handleGetConfigFormRequest(response);
+    } else if (request.method === "PUT" && pathname === "/api/settings/config/form") {
+      void handlePutConfigFormRequest(request, response);
     } else if (request.method === "GET" && pathname === "/api/settings/config") {
       handleGetConfigRequest(response);
     } else if (request.method === "PUT" && pathname === "/api/settings/config") {
       void handlePutConfigRequest(request, response);
+    } else if (request.method === "GET" && pathname === "/settings/whatsapp") {
+      serveWhatsappPage(response, config);
+    } else if (request.method === "GET" && pathname === "/api/settings/whatsapp") {
+      handleGetWhatsappRequest(response);
     } else if (request.method === "GET" && pathname === "/signal/captcha") {
       serveSignalCaptchaPage(response);
     } else if (request.method === "POST" && pathname === "/signal/captcha") {

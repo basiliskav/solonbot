@@ -28,8 +28,10 @@ neither `postgres` nor `pg-backup` needs one.
 
 The app mounts `./data/main` read-write at `/app/config` so its configuration editor can
 update `config.toml`. `plugin-runner`, `coder`, `signal-bridge`, and `python-runner`
-mount it read-only and load it only when they start. The `plugin-runner` and `coder`
-containers share `./data/plugins` and `./cache/plugins`. `plugin-runner` also mounts
+mount it read-only. All of them load it only when they start, except that the `coder`
+reads only the password then and reads `[coder]` at the start of each coding task. The
+`plugin-runner` and `coder` containers share `./data/plugins` and `./cache/plugins`.
+`plugin-runner` also mounts
 `./data/scripts` at `/scripts` for standalone scripts; the coder does not mount it.
 
 ---
@@ -959,7 +961,7 @@ calls like it for a while. The first plugin to use this is the sysadmin plugin, 
   name is written as it is only when it is a plain identifier (letters, digits,
   underscore, hyphen); any other name is written in the same escaped form as a
   value, because the names are keys of the call that the agent chooses. Each
-  value is cut at 500 characters. When a value is cut or a parameter line is dropped, the message
+  value is cut at 1500 characters. When a value is cut or a parameter line is dropped, the message
   says that the call is too long to show in full here and that the owner must open
   the link to see it and approve. The text holds parameter values the agent
   supplied, so it is sent in a form that is not parsed as markup, as far as each
@@ -1009,7 +1011,8 @@ calls like it for a while. The first plugin to use this is the sysadmin plugin, 
   bridge can approve the request on a reaction. The legend and the secret are sent only
   with a complete message, for the reason the Telegram buttons have, and only when the
   text with the legend is at most 2000 UTF-8 bytes (see "Approving by a reaction on
-  Signal"). `always` stays on the link. The checks the bridge makes on a
+  Signal"). Any other notification on Signal says that reactions do not work on it.
+  `always` stays on the link. The checks the bridge makes on a
   reaction, and the reaction it sends back with the outcome, are in "Approving by a
   reaction on Signal".
 - **Why the web approval needs a secret.** The agent can publish pages with
@@ -1550,25 +1553,41 @@ of the token. Existing rows get no tokens.
 
 ## Web UI
 
-- `GET /settings/config` serves the configuration editor. It loads the raw file through
-  `GET /api/settings/config`, which returns `{ content }` from `CONFIG_PATH`.
-- `PUT /api/settings/config` accepts `{ content: string }`, validates it with
-  `parseConfig`, copies the current file to `<CONFIG_PATH>.bak`, and writes the raw
-  submitted content. It responds before exiting after 500ms; Docker Compose restarts the
-  app through its `restart: unless-stopped` policy.
-- Saving interrupts any in-progress agent turn. `plugin-runner`, `coder`,
-  `signal-bridge`, and `python-runner` do not reload `config.toml`, so changes affecting
-  them require manually restarting those containers.
+- `GET /settings/config` serves the configuration form and `GET /settings/config/text` the
+  raw text editor. Both pages are rendered by `src/config-page.ts` and link to each other.
+- `src/config-fields.ts` is the declarative list of sections and fields (dotted path,
+  label, hint, type, required). The form is rendered from it and the save endpoint accepts
+  only its paths, so a new setting needs an entry there. `src/config-fields.test.ts` fails
+  when `config.example.toml` has a setting or section that the list lacks.
+- `GET /api/settings/config/form` returns `{ values, sections }` for the known settings and
+  optional sections, with `Cache-Control: no-store` because the values include secrets.
+- `PUT /api/settings/config/form` accepts `{ changes, sections }`: path to new value or
+  `null` to remove, and section to on or off. It applies them to the parsed current file and
+  rewrites the text with `@decimalturn/toml-patch`, which keeps comments and unknown
+  settings. Switching a section off deletes its table with adjacent comments. Unknown paths,
+  wrong types, emptied required settings and a section switched on without its required
+  settings are refused with 400. Errors never quote the file.
+- `GET /api/settings/config` returns `{ content }` from `CONFIG_PATH`.
+  `PUT /api/settings/config` accepts `{ content: string }`.
+- Both `PUT` routes share one save step: validate with `parseConfig`, refuse a `[coder]`
+  section that `load_coder_settings` in `coder/server.py` would refuse (a check made only on
+  save, so it never stops app startup), copy the current file to `<CONFIG_PATH>.bak`, write,
+  respond, and exit after 500ms; Docker Compose restarts the app through its
+  `restart: unless-stopped` policy.
+- Saving interrupts any in-progress agent turn. `plugin-runner`, `signal-bridge`, and
+  `python-runner` do not reload `config.toml`, so changes affecting them require manually
+  restarting those containers. The `coder` applies a `[coder]` change to the next coding
+  task, but a password change still requires restarting it too.
 
-The configuration editor endpoints use the default Basic Auth policy and are never
+The configuration pages and endpoints use the default Basic Auth policy and are never
 public.
 
 ### Pages
 
 - `GET /` is the Overview (chat) page. `GET /settings` is the Settings screen, which
-  links to Config, Agents, Approvals, provider login, and the Signal captcha; the desktop
-  sidebar reaches the same destinations directly, except Approvals, which is linked
-  from the Settings screen only.
+  links to Config, Agents, Approvals, provider login, the Signal captcha, and WhatsApp
+  linking; the desktop sidebar reaches the same destinations directly, except Approvals
+  and WhatsApp, which are linked from the Settings screen only.
 - `GET /settings/agents` is a read-only, server-rendered page (no page script, no JSON
   API) listing each subagent with its effective tools and plugins, contacts, cron entries,
   last message time and system prompt. Each subagent is a native `<details>` row, collapsed
@@ -1581,8 +1600,15 @@ public.
   the server's time zone. On mobile it has no tab of its own and
   keeps the Settings tab active.
 - `GET /settings/allowlist`, `GET /settings/plugins`, `GET /settings/config`,
-  `GET /approvals`, `GET /login`, `GET /explorer`, and `GET /signal/captcha` serve the
+  `GET /settings/config/text`, `GET /approvals`, `GET /login`, `GET /explorer`, and `GET /signal/captcha` serve the
   remaining pages. `GET /plugins` redirects to `/settings/plugins`.
+- `GET /settings/whatsapp` shows the state of the WhatsApp link and, while a scan is
+  awaited, the pairing QR code. It polls `GET /api/settings/whatsapp` every 3 seconds,
+  which returns `{ status }`, where `status` is `not_configured`, `connecting`,
+  `waiting_for_scan`, `connected`, `logged_out`, or `gave_up`, plus `qrSvg` while
+  waiting. `src/whatsapp.ts` keeps this state in memory and drops the code when the scan
+  succeeds or the socket closes. The server draws the SVG with `qrcode-generator`. Both
+  routes require auth and send `Cache-Control: no-store`.
 - Every page renders its content into the shared shell, except `/login` and
   `/signal/captcha`, which use the centered no-nav variant.
 - The database explorer reads the schema from `GET /api/explorer/tables/<table>`, where
@@ -2162,7 +2188,8 @@ its notification. The app and the bridge share the work:
   `approvalSecret` field of `/send`. The three reactions, compared after U+FE0F is
   stripped, are `👍` for `once`, `🕐` for `hour` and `📅` for `day`. `always` is not
   available as a reaction; the owner approves it through the link. An incomplete message
-  has no reaction line and no `approvalSecret`, and so does a complete one whose text
+  has a line saying that reactions do not work on it in place of the reaction line, and no
+  `approvalSecret`, and so does a complete one whose text
   with the reaction line is longer than 2000 UTF-8 bytes: signal-cli 0.14.5 moves the
   text of a longer message out of the inline body, and a reaction to it cannot be
   matched to the message the bridge sent. The app withholds `approvalSecret` for such
@@ -2212,6 +2239,9 @@ its notification. The app and the bridge share the work:
 | `src/typing.ts` | Typing/presence indicator for the chat that triggered a turn |
 | `src/database.ts` | All SQL queries, schema init, migrations |
 | `src/config.ts` | Config loading and validation; loads prompt files |
+| `src/config-fields.ts` | Declarative list of the settings in the config form |
+| `src/config-settings.ts` | Config read and save endpoints (form and raw text), shared validate, backup, write and restart |
+| `src/config-page.ts` | Config form page and raw text editor page |
 | `src/search.ts` | `db_search` tool: full-text + optional semantic search with RRF merge |
 | `src/plugin-tools.ts` | `manage_plugins`, `run_plugin_tool`, `request_coding_task` tools; shared `preparePluginToolCall` checks and `runPreparedPluginTool` run |
 | `src/scripts.ts` | `manage_scripts` tool, shared `runScriptForAgent`, run tokens, and `POST /api/scripts/tool-call` handler |
@@ -2246,21 +2276,25 @@ its notification. The app and the bridge share the work:
 
 The `coder` container wraps the `claude` headless CLI binary. It:
 1. Receives `POST /code { taskId, plugin, message }`.
-2. Looks up the plugin directory's UID/GID from the filesystem.
-3. Creates a matching Unix user in the coder container.
-4. Copies `.credentials.json` into the plugin directory (owned by the plugin user).
-5. Runs `claude -p <message> --output-format json --dangerously-skip-permissions` as
+2. Reads and validates the `[coder]` section of `config.toml`, once per task, so one task
+   never mixes old and new settings.
+3. Looks up the plugin directory's UID/GID from the filesystem.
+4. Creates a matching Unix user in the coder container.
+5. Copies `.credentials.json` into the plugin directory (owned by the plugin user).
+6. Runs `claude -p <message> --output-format json --dangerously-skip-permissions` as
    the plugin user with `HOME` set to the plugin directory.
-6. Copies refreshed credentials back and cleans up.
-7. Posts the result to `app:3000/chat` with `source: "coder"`.
+7. Copies refreshed credentials back and cleans up.
+8. Posts the result to `app:3000/chat` with `source: "coder"`.
 
 Both credential copies open `.claude` and `.credentials.json` relative to the plugin directory's file descriptor with `O_NOFOLLOW`, because the plugin user owns that directory and could otherwise swap in a symlink, and a plugin's `.credentials.json` is only copied back when it is a regular file with a single link, under 1 MB and valid JSON.
 
-Authentication is selected from the `[coder]` section only. With no `[coder].apiKey`/`[coder].baseUrl` the coder uses the subscription OAuth credentials described above. When both are set, it passes them to `claude` as `ANTHROPIC_API_KEY`/`ANTHROPIC_BASE_URL` and skips the credentials copy. Setting only one of the two is a startup error, and the top-level `apiKey`/`baseUrl` never affect the coder. When `[coder].oauthToken` is set (a long-lived token from `claude setup-token`), it passes it as `CLAUDE_CODE_OAUTH_TOKEN` and also skips the credentials copy. Setting both `oauthToken` and `apiKey`/`baseUrl` is a startup error.
+Authentication is selected from the `[coder]` section only. With no `[coder].apiKey`/`[coder].baseUrl` the coder uses the subscription OAuth credentials described above. When both are set, it passes them to `claude` as `ANTHROPIC_API_KEY`/`ANTHROPIC_BASE_URL` and skips the credentials copy. Setting only one of the two is invalid, and the top-level `apiKey`/`baseUrl` never affect the coder. When `[coder].oauthToken` is set (a long-lived token from `claude setup-token`), it passes it as `CLAUDE_CODE_OAUTH_TOKEN` and also skips the credentials copy. Setting both `oauthToken` and `apiKey`/`baseUrl` is invalid.
+
+The server reads only the password at startup, and a missing one stops it. An invalid `[coder]` section does not: each task fails, and the reason, which never contains a config value, is posted back to the app.
 
 A background thread runs `claude update` as the coder user (uid/gid 9999) at startup
 and every 24 hours, keeping the CLI current; the native installer swaps versions
 atomically, so in-flight tasks are unaffected.
 
-The LLM process cannot read `config.toml` because the entrypoint (running as root)
-extracts only the needed values before exec-ing the server.
+The LLM process cannot read `config.toml` because the file is mounted under `/root`, which
+only root can enter. The server reads it as root and runs `claude` as the plugin user.

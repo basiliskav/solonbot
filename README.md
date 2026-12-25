@@ -54,14 +54,30 @@ Prompt cache retention is set with the top-level `cacheRetention` key: `"short"`
 
 ### Config editor
 
-After the app starts, open `/settings/config` to edit `config.toml` in the browser. The
-page is protected by HTTP Basic Auth and displays the raw configuration, including any
-secrets it contains. A valid save creates a single `<CONFIG_PATH>.bak` backup, saves the
-new content, and restarts the app; this interrupts any in-progress agent turn.
+After the app starts, open `/settings/config` to change the settings in `config.toml` in the
+browser. It is a form with one field per setting. Only the settings you change are written,
+so your comments and any settings the form does not know stay as they are. Optional
+sections (Signal, Telegram, WhatsApp, email, coder, embeddings and the OpenAI-compatible API)
+have an on/off switch. Switching a section off deletes it from the file, with its values
+and nearby comments. Emptying an optional setting removes its line, and comments directly
+above that line can be removed with it.
 
-`plugin-runner`, `coder`, `signal-bridge`, and `python-runner` read `config.toml` only
-when they start. Changes that affect them, such as the password, require manually
-restarting those containers.
+"Edit as text" leads to `/settings/config/text`, which edits the raw file. Both pages are
+protected by HTTP Basic Auth and give access to every secret in the configuration.
+
+A save from either page is refused if the result is not a valid configuration, or if the
+`[coder]` section has no `model`, sets only one of `apiKey`/`baseUrl`, or sets `oauthToken`
+together with them. A valid save creates a single `<CONFIG_PATH>.bak` backup, saves the new
+content, and restarts the app; this interrupts any in-progress agent turn.
+
+The form is driven by the field list in `src/config-fields.ts`. A new setting needs an
+entry there as well as in `config.example.toml`; a test fails while one is missing.
+
+`plugin-runner`, `signal-bridge`, and `python-runner` read `config.toml` only when they
+start. Changes that affect them require manually restarting those containers. The `coder`
+reads the `[coder]` section at the start of each coding task, so a saved change applies to
+the next task. It reads the password only when it starts, so a password change requires
+manually restarting every one of these containers, the `coder` included.
 
 ### Custom and OpenAI-compatible endpoints
 
@@ -78,7 +94,7 @@ The app supports two authentication modes: API key or OAuth.
 
 ### Claude Code setup
 
-The `coder` container is optional (needed only for the self-programming feature). By default it uses Claude Code with subscription auth (OAuth), separate from the main app's API key. To use an Anthropic-compatible API endpoint instead, set both `[coder].apiKey` and `[coder].baseUrl` in `config.toml`; Claude Code then uses them as `ANTHROPIC_API_KEY` and `ANTHROPIC_BASE_URL`. The top-level `apiKey`/`baseUrl` only configure the main app's model and never affect the coder. Setting only one of the two `[coder]` keys is a startup error.
+The `coder` container is optional (needed only for the self-programming feature). By default it uses Claude Code with subscription auth (OAuth), separate from the main app's API key. To use an Anthropic-compatible API endpoint instead, set both `[coder].apiKey` and `[coder].baseUrl` in `config.toml`; Claude Code then uses them as `ANTHROPIC_API_KEY` and `ANTHROPIC_BASE_URL`. The top-level `apiKey`/`baseUrl` only configure the main app's model and never affect the coder. Setting only one of the two `[coder]` keys makes every coding task fail with a message that says so.
 
 The interactive OAuth login below expires after a while, and every coding task then fails until you log in again. To avoid that, run `claude setup-token` (in the coder container or on any machine with Claude Code) and set the printed token as `[coder].oauthToken`. Claude Code then uses it as `CLAUDE_CODE_OAUTH_TOKEN`, and you can skip steps 3 and 4. `oauthToken` can't be combined with `[coder].apiKey`/`[coder].baseUrl`.
 
@@ -127,9 +143,11 @@ WhatsApp uses [Baileys](https://github.com/WhiskeySockets/Baileys), an unofficia
 
 1. Add a `[whatsapp]` section to your `config.toml` (see `config.example.toml` for the format).
 2. Start the containers: `docker compose up --build`
-3. A QR code will appear in the app logs (`docker compose logs -f app`).
+3. Open `/settings/whatsapp` (also linked from the Settings screen) to see the QR code.
+   It also appears in the app logs (`docker compose logs -f app`).
 4. Open WhatsApp on your phone, go to **Linked devices**, and scan the QR code.
-5. The session persists across restarts in `./data/whatsapp`.
+5. The session persists across restarts in `./data/whatsapp` (the default location). If WhatsApp logs the
+   device out, delete the files in that directory and restart the app to link again.
 6. Add allowed phone numbers via the `/settings` web UI.
 
 ### Email setup
@@ -545,11 +563,31 @@ These require auth.
 - `POST /signal/captcha`: body `{ "captcha": "signalcaptcha://..." }`, forwarded to the
   Signal bridge when Signal registration requires a captcha.
 
+### Configuration
+
+- `GET /api/settings/config/form`: returns `{ values, sections }`, the known settings that
+  are in `config.toml`, keyed by dotted path, and the optional sections that exist. The
+  values include secrets.
+- `PUT /api/settings/config/form`: body `{ changes, sections }`. `changes` maps a setting's
+  dotted path to its new value, or `null` to remove it. `sections` maps an optional section
+  to `true` (on) or `false` (delete it).
+- `GET /api/settings/config`: returns `{ content }`, the raw file.
+- `PUT /api/settings/config`: body `{ content }`, replaces the file.
+
+Both `PUT` routes restart the app after a successful save.
+
+### WhatsApp link status
+
+- `GET /api/settings/whatsapp`: returns `{ status }` (`not_configured`, `connecting`,
+  `waiting_for_scan`, `connected`, `logged_out` or `gave_up`), with the QR code as
+  `qrSvg` while waiting for a scan.
+
 ### Web UI pages
 
 `GET /` (chat), `/login`, `/explorer`, `/settings` (the Settings screen), `/settings/config`,
-`/settings/plugins`, `/settings/allowlist`, `/settings/agents`, `/approvals` (reached from the
-Settings screen), and `/signal/captcha` serve the HTML pages. All but `/settings/agents` use the
+`/settings/config/text`,
+`/settings/plugins`, `/settings/allowlist`, `/settings/agents`, `/approvals` and
+`/settings/whatsapp` (both reached from the Settings screen), and `/signal/captcha` serve the HTML pages. All but `/settings/agents` use the
 endpoints above; that one is a read-only, server-rendered list of subagents with their tools,
 plugins, contacts, scheduled jobs and instructions. `/plugins` redirects to `/settings/plugins`. The web chat on the
 overview page accepts file attachments (picked, pasted, or dropped onto the chat), with a
@@ -742,7 +780,7 @@ the plugin and tool, the parameters of the call, and a link to the call on
 parameter value is shown in its escaped form: it is written as JSON on one line, with
 line breaks, control characters and invisible or bidirectional characters written out
 (such as `\n` or `\u202e`), so a value cannot hide a second line or reverse part of
-the text. A value is cut at 500 characters in the message. The message
+the text. A value is cut at 1500 characters in the message. The message
 goes to the channel you last wrote to the bot on, among Telegram, Signal, WhatsApp, and
 email. After a restart, until you have written once, it goes to the first of those that
 is set up. The waiting call is also on the `/approvals` page, which you reach from
@@ -762,7 +800,8 @@ You can approve like this:
   message with ✅ once your approval is registered. **Always** cannot be given by a
   reaction: open the link for it. Like the Telegram buttons, the reactions only work
   when the message shows the whole call, and not when the message is too long for
-  Signal to send as one text. The reactions stop working after the Signal
+  Signal to send as one text. Such a message says that reactions do not work on it; open
+  the link instead. The reactions stop working after the Signal
   bridge restarts; open the link instead.
 - **On any channel:** open the link in the message. It takes you to `/approvals` and
   shows that one call with four buttons, one per duration. Pick one.
