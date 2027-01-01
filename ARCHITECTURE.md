@@ -39,7 +39,7 @@ reads only the password then and reads `[coder]` at the start of each coding tas
 ## Message flow
 
 ```
-External caller (Telegram / Signal / WhatsApp / email / another bot / Pebble Index / OpenAI API / CLI)
+External caller (Telegram / Signal / WhatsApp / email / another bot / OpenAI API / CLI)
   → POST /chat  (or webhook endpoint)
   → request handler  (src/index.ts)
   → enqueueMessage  (src/queue.ts)
@@ -61,6 +61,12 @@ the caller waits for the normal response string. The async path does not bypass 
 queue, so its serialization, routing, owner-only `/stop`, and owner-steering behavior
 remain the same. A present non-boolean `async` value is rejected before raw file
 attachments are written.
+
+Some HTTP clients drop a request after 10 seconds without data, so a synchronous request
+gets one space every 5 seconds until the turn ends, followed by the normal JSON. The
+first space sends status `200`, so a later failure is an `{"error":"..."}` body on a
+`200`. A failure before it keeps its real status. Callers must read the whole body to
+know whether the turn succeeded. A client disconnect stops the spaces but not the turn.
 
 `POST /chat` also accepts two optional fields that channels may supply:
 `participant` (`{ id, name }`, the individual who sent a group message) and
@@ -105,7 +111,8 @@ Owner messages arriving while a turn is in progress are **steered** into the run
 turn via `Agent.steer()` rather than queued. This applies to a message from an owner
 identity on a channel with `ownerMessagesSteer` set in the channel table
 (`src/channels.ts`), and to a direct call with no source (the CLI), which is always
-treated as the owner. Non-owner messages are always queued.
+treated as the owner. Non-owner messages are queued rather than owner-steered; the
+only exception is the opted-in OpenAI API correction path described below.
 A message with one or more attachments is never steered, because a steered message
 carries text only and the files would be lost. It is queued and runs as its own turn
 with its attachments, even when its sender would otherwise qualify for steering.
@@ -132,11 +139,39 @@ skipped by that count, and so is the initial user message of the silent-subagent
 nudge, which is a second `prompt()` call whose text is not steering. When the entry
 finishes with any outcome (success, abort, error, or on the way to a retry, before
 the retry sleep), the queue calls `Agent.clearSteeringQueue()`, puts the undelivered
-tail of the record at the front of the queue in its original order as normal owner
-entries, and resets the record. The caller of a re-queued message already received
-the steering acknowledgement, so the re-queued entry's promise is never observed. If
-Pi ever reports more delivered steered messages than the record holds, the queue
-throws, since that means the bookkeeping is out of sync.
+tail of the owner-steered record at the front of the queue in its original order as
+normal owner entries, and resets the record. The caller of a re-queued owner-steered
+message already received the steering acknowledgement, so its promise is never
+observed; opted-in OpenAI API corrections are re-queued with their real callbacks as
+described below. If Pi ever reports more delivered steered messages than the record
+holds, the queue throws, since that means the bookkeeping is out of sync.
+
+OpenAI API streaming requests can opt in to a separate, scoped steering path by
+passing an optional `ClientSteeringHandle` (`streamId`, `isOpen()`,
+`onSteered(intoStreamId)`, `onSteeringApplied(requestStreamId)`) as the last
+`enqueueMessage` argument. It is stored on the `QueueEntry` for an opted-in turn and
+on the `SteeredMessage` of an opted-in correction. An opted-in correction steers only
+when every match condition holds at arrival: the current entry came from an opted-in
+request, both entries have source `openai-api` and the same device sender, the
+current entry's handle reports its connection open, `agent.state.isStreaming` is
+true, and the correction has text with no attachments and no extra tools. Otherwise
+it takes the normal queue path. The steered text is formatted as
+`formatUserMessage(text, "openai-api", deviceName)`, never as the owner.
+
+An opted-in correction's promise stays pending until Pi delivers it or its turn ends.
+`recordSteeredMessageDelivered` notifies the running stream with
+`onSteeringApplied(correctionStreamId)` and the correction's stream with
+`onSteered(runningStreamId)`, then resolves the correction's promise. If the turn
+ends (success, abort, error, or before the retry sleep) with corrections still
+undelivered, `reclaimUndeliveredSteeredMessages` puts those opted-in corrections back
+at the front of the queue in their original order as their own entries, keeping the
+real `resolve`, `reject`, `onTextDelta`, and steering handle so their replies stream
+to their own requests. Owner-steered messages keep their existing fire-and-forget
+re-queue. While an opted-in entry runs, `queueAgent.steeringMode` is set to `"all"` so
+corrections waiting at a steering poll reach the model together; every other entry
+runs with `"one-at-a-time"`. One known limit: if the running request's connection
+closes after a correction was accepted but before delivery, the correction is still
+delivered to Pi and acknowledged.
 
 The queue is a plain in-memory array (`queue: QueueEntry[]`) with a single `processing`
 boolean flag. It is strictly single-threaded — only one `handlePrompt` call runs at a
@@ -216,8 +251,8 @@ app password. The `source` field routes them to the main agent's conversation.
 
 Each callback path (`postCallback` in the plugin-runner, `post_result` in the coder)
 retries the POST with growing backoff (5s, 15s, 30s, 60s, 120s between attempts) on
-network errors and non-2xx responses, so a brief app restart does not silently lose an
-async result. There is no persistent outbox: if every retry fails, the result is logged
+network errors, non-2xx responses, truncated bodies and error bodies, so a brief app
+restart does not silently lose an async result. There is no persistent outbox: if every retry fails, the result is logged
 as an error and discarded.
 
 ---
@@ -1545,8 +1580,6 @@ of the token. Existing rows get no tokens.
   script`, before it looks the page up. A browser sends that header when it fetches a
   service worker script, and an agent-written page must not be installed as one (see
   "Approvals", "Service workers").
-- `POST /pebble-index/webhook` requires Basic Auth. It accepts a multipart Pebble Index
-  ring recording and queues it directly for the main agent.
 - `plugin-runner` and `coder` also enforce Basic Auth on all endpoints.
 - Outbound callbacks from `plugin-runner` and `coder` to `app:3000/chat` use the same
   password, read from `config.toml` at startup.
@@ -1923,6 +1956,21 @@ does not abort the turn, and later writes are skipped. An exception after the
 headers were sent produces a `data` event in the error shape and ends the
 response without `[DONE]`.
 
+### Steering
+
+A streaming request opts in to steering with `X-Stavrobot-Steer: true`
+(case-insensitive). Any other value, or the header without `"stream": true`,
+returns `400` before any attachment is saved. An opted-in stream passes a
+`ClientSteeringHandle` to `enqueueMessage` built from its `chatcmpl-<uuid>` id and
+stream methods. A delivered correction's stream receives one empty-delta chunk
+with `finish_reason: "stop"` and `stavrobot: {"event": "steered", "into":
+"<running stream id>"}`, then `data: [DONE]`, with no content. At the same
+delivery the running stream receives one empty-delta chunk per correction with
+`finish_reason: null` and `stavrobot: {"event": "steering_applied", "request":
+"<correction stream id>"}`, and the next content after that marker omits the
+blank-line separator. A correction that is never delivered is re-queued with its
+stream callbacks and answers its own request.
+
 ---
 
 ## Inbound message sources
@@ -1935,7 +1983,6 @@ response without `[DONE]`.
 | `"whatsapp"` | WhatsApp (Baileys) |
 | `"email"` | Email webhook |
 | `"bot"` | Another Stavrobot instance, through `POST /bot/message` (sender is the peer's host name) |
-| `"pebble-index"` | Pebble Index ring webhook |
 | `"openai-api"` | OpenAI-compatible chat completions endpoint (sender is the device name from `[openaiApi.tokens]`) |
 | `"cron"` | Scheduler |
 | `"coder"` | Coder agent callback |
@@ -1950,9 +1997,9 @@ entry goes to that agent instead. An `approval` message carries the agent ID rec
 the pending request, so it reaches the agent that made the call, whether that is the
 main agent or a subagent. External sources that are chat channels (the channels
 with `gated` set in the channel table) go through allowlist + interlocutor lookup to
-determine the target agent. Any other source (such as `pebble-index`) routes directly to the
-main agent without those gates. Every message needs both a source and a sender, and a
-message missing either is dropped, except `openai-api`: its sender is a device name from
+determine the target agent. Any other source (such as a custom name sent to `POST /chat`)
+routes directly to the main agent without those gates. Every message needs both a source and
+a sender, and a message missing either is dropped, except `openai-api`: its sender is a device name from
 `[openaiApi.tokens]`, not an identity, so it is handled before the owner and gated checks
 (a device name must never match an owner identity or an allowlist entry) and it is let
 through even without a sender, which then falls back to the source name. The sender is the
@@ -2230,7 +2277,6 @@ its notification. The app and the bridge share the work:
 | File | Role |
 |---|---|
 | `src/index.ts` | HTTP server, routing, auth middleware, all endpoint handlers |
-| `src/pebble-index.ts` | Pebble Index multipart ring webhook handler |
 | `src/openai-api.ts` | OpenAI-compatible `GET /v1/models` and `POST /v1/chat/completions` handler |
 | `src/bot.ts` | Bot channel: `POST /bot/message` and `POST /bot/verify` handlers, send to a peer, sender verification by call-back, rate limit |
 | `src/agent/index.ts` | Agent setup, all built-in tool definitions, `handlePrompt`, compaction, truncation |
