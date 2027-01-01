@@ -15,7 +15,6 @@ It has all the nice features of an AI assistant, but focuses on sandboxing, isol
 - **Use any model you want.** Local, OpenRouter, Anthropic/OpenAI. Whatever [Pi](https://pi.dev) supports, the bot can use.
 - **Signal/Telegram/WhatsApp/Email integration.** Two-way messaging, with formatting, attachments, etc.
 - **Bot-to-bot messaging.** Two Stavrobot instances can exchange text messages over HTTPS, so your bot can talk to someone else's bot on your behalf.
-- **Pebble Index integration.** Ring recordings can be queued directly for the agent.
 - **OpenAI-compatible API.** Any Chat Completions client, such as the Even Realities glasses, can talk to the bot.
 - **Three-tier knowledge.** Remembers everything without blowing out its context.  Intelligently and transparently retrieves data from its memory.
 - **Low token usage.** Various optimizations have been made to be light on token usage. It even uses [TOON](https://github.com/toon-format/toon) internally.
@@ -160,14 +159,6 @@ Email uses a Cloudflare Email Worker for inbound delivery and SMTP for outbound.
 3. In Cloudflare Email Routing, add a rule to forward inbound mail to the worker.
 4. Add allowed sender addresses via the `/settings` web UI.
 
-### Pebble Index setup
-
-Configure Pebble Index to send ring webhooks to `POST /pebble-index/webhook` with HTTP
-Basic authentication using Stavrobot's configured password. The multipart request must
-include `recordedAt` (epoch milliseconds) and `client`, and can include a `transcription`
-and an `audio/mp4` `audio` file. Audio recordings are queued for the agent as `.m4a`
-attachments.
-
 ### OpenAI-compatible API
 
 Apps that speak the OpenAI Chat Completions API can talk to Stavrobot. All they
@@ -233,6 +224,13 @@ blocks until the agent has finished its turn, which can take a while if the agen
 tools. Set `"async": true` to acknowledge after the message is submitted through
 `enqueueMessage` without waiting for the turn to finish.
 
+Some HTTP clients drop a request after 10 seconds without data, so while a synchronous
+request waits, the server sends one space every 5 seconds, followed by the JSON reply.
+JSON parsers ignore leading whitespace. The first space commits the status to `200`, so a
+failure after it arrives as `200` with an `{"error":"..."}` body. Check the body, not
+only the status. If the connection closes before the JSON is complete, the outcome is
+unknown: the turn can still finish, so sending the message again can repeat it.
+
 Request body is a JSON object (maximum 25 MB) with these fields. At least one of
 `message`, `files`, or `attachments` is required.
 
@@ -274,7 +272,8 @@ Two special cases:
   started that turn is synchronous.
 
 Response: with `async` omitted or set to `false`, `200` with
-`{"response": "<agent reply>"}`. With `async: true`, the response is `202` with
+`{"response": "<agent reply>"}`, or with `{"error": "..."}` for a failure after the first
+keepalive space. With `async: true`, the response is `202` with
 `{"accepted":true}`; it follows the same enqueue path, preserving routing, the
 owner-only `/stop` command, and owner steering behavior, but no agent reply is returned
 to that request. For synchronous calls, a dropped message (unknown sender on a gated
@@ -286,7 +285,7 @@ rejection is logged because the HTTP response has already been sent.
 
 Errors: `400` for invalid JSON, a body with none of the required fields, or a present
 non-boolean `async` field; `401` for a missing or wrong password, `413` if the body
-exceeds 25 MB, `500` for anything else.
+exceeds 25 MB, `500` for anything else that fails before the first keepalive space.
 
 Examples:
 
@@ -343,6 +342,25 @@ With `"stream": true`, the response is a `text/event-stream` of
 - Disconnecting does not stop the bot's turn.
 - `stream_options` is ignored, so no usage is reported.
 
+A streaming request opts in to steering by sending the header
+`X-Stavrobot-Steer: true` (case-insensitive; any other value, or the header
+without `"stream": true`, returns `400`). While an opted-in request from one
+device has an open stream and an active model run, a text-only opted-in request
+from the same device with no tools is injected into that running turn instead of
+waiting in the queue. The correction's stream waits until the bot actually
+receives it, then ends with a final chunk containing `stavrobot: {"event":
+"steered", "into": "<running stream id>"}` and `data: [DONE]`, with no content.
+At the same time the running stream receives a marker chunk with `stavrobot:
+{"event": "steering_applied", "request": "<correction stream id>"}` for each
+delivered correction; the next reply content after a marker has no blank-line
+separator. If a correction is not delivered before its turn ends, it is moved to
+the front of the queue with its callbacks kept, so it runs as its own turn and
+its reply streams to its own request. Steering only works between opted-in
+requests from the same device; other requests and owner channel messages always
+use the normal queue and owner steering rules. One known limitation: if the
+running request's connection closes after a correction was accepted but before
+delivery, the correction is still delivered and acknowledged.
+
 For `POST /v1/chat/completions`, the `content` of the last message with role
 `user` may be a string or an array of content parts. Its text parts are joined
 with newlines and sent to the main agent as source `openai-api` with the name of
@@ -377,22 +395,18 @@ Some behaviour is deliberately non-standard:
 
 Errors on this route use the OpenAI error shape,
 `{"error": {"message": "...", "type": "invalid_request_error"}}`: `400` for
-invalid JSON, a request whose last user message has no text, image, or audio, or
-an invalid client tool name; `413` above 10 MiB.
+invalid JSON, a request whose last user message has no text, image, or audio, an
+invalid client tool name, or a bad steering header; `413` above 10 MiB.
 
-### Webhooks
+### Email webhook
 
-These accept inbound messages from external services. Each has its own authentication.
+This route accepts inbound email.
 
 - `POST /email/webhook` (**public**). Called by the Cloudflare Email Worker. Authenticated
   by `Authorization: Bearer <webhookSecret>` from the `[email]` config section. Body is
   JSON `{ "from", "to", "raw" }` where `raw` is the full RFC 822 message. Responds
   `200 {"ok": true}` immediately and processes the email in the background. Returns `404`
   if email is not configured.
-- `POST /pebble-index/webhook`. Basic auth. Body is `multipart/form-data` with
-  `recordedAt` (epoch milliseconds), `client`, and at least one of a `transcription` text
-  field or an `audio` file part (`audio/mp4`, maximum 25 MB). Responds `200 {"ok": true}`
-  immediately and queues the recording for the agent in the background.
 
 ### Bot messages
 

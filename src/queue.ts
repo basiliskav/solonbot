@@ -62,6 +62,17 @@ interface DroppedRouting {
   dropReason: "mentions_only";
 }
 
+// A handle for an opted-in OpenAI API stream. The queue uses it to check whether
+// the request that opened the turn is still connected, to tell a correction's
+// stream that Pi delivered it, and to tell the running stream that a correction
+// was applied to its turn.
+export interface ClientSteeringHandle {
+  streamId: string;
+  isOpen(): boolean;
+  onSteered(intoStreamId: string): void;
+  onSteeringApplied(requestStreamId: string): void;
+}
+
 interface QueueEntry {
   message: string | undefined;
   source: string | undefined;
@@ -76,6 +87,9 @@ interface QueueEntry {
   participant: Participant | undefined;
   senderLabel: string | undefined;
   addressedToBot: boolean | undefined;
+  // Set only when the request opted in to OpenAI API steering. Its presence is
+  // what makes this turn eligible to receive later corrections.
+  clientSteeringHandle: ClientSteeringHandle | undefined;
   retries: number;
   // The user message this turn saved, reported by handlePrompt through
   // onUserMessageSaved, with the agent it was saved for. A retry spreads the
@@ -93,6 +107,16 @@ interface SteeredMessage {
   source: string | undefined;
   sender: string | undefined;
   participant: Participant | undefined;
+  // Present only for an opted-in OpenAI API correction. Its promise stays
+  // pending until Pi delivers the correction or the turn ends, so a correction
+  // that is never delivered can be re-queued with the callbacks that make its
+  // own turn answer its requesting stream.
+  client: {
+    handle: ClientSteeringHandle;
+    onTextDelta: TextDeltaCallback | undefined;
+    resolve: (value: string) => void;
+    reject: (reason: unknown) => void;
+  } | undefined;
 }
 
 const queue: QueueEntry[] = [];
@@ -130,15 +154,28 @@ function recordSteeredMessageDelivered(): void {
   if (deliveredSteeredMessageCount >= steeredMessages.length) {
     throw new Error(`Pi delivered more steered messages than the ${steeredMessages.length} the queue recorded; steering bookkeeping is out of sync.`);
   }
+  const steered = steeredMessages[deliveredSteeredMessageCount];
   deliveredSteeredMessageCount += 1;
+  if (steered.client === undefined) {
+    return;
+  }
+  const runningHandle = currentEntry?.clientSteeringHandle;
+  if (runningHandle === undefined) {
+    throw new Error("Pi delivered an opted-in steering correction but the running queue entry has no steering handle; steering bookkeeping is out of sync.");
+  }
+  runningHandle.onSteeringApplied(steered.client.handle.streamId);
+  steered.client.handle.onSteered(runningHandle.streamId);
+  steered.client.resolve("Message received, steering the current request.");
 }
 
 // Pi's steering queue outlives a single run, so a message steered too late for
 // this turn must be taken back out and run as its own turn; otherwise it is
 // injected into whatever conversation prompts next. Every steer the queue makes
-// is recorded above, so clearing the rest is safe. The sender already received
-// the steering acknowledgement, so the re-queued entries' promises are never
-// observed.
+// is recorded above, so clearing the rest is safe. An owner-steered message's
+// sender already received the steering acknowledgement, so its re-queued entry's
+// promise is never observed. An opted-in OpenAI API correction still owns a
+// waiting stream, so its entry keeps the real callbacks and streams its own
+// reply when it runs.
 function reclaimUndeliveredSteeredMessages(): void {
   const undelivered = steeredMessages.slice(deliveredSteeredMessageCount);
   steeredMessages = [];
@@ -156,15 +193,16 @@ function reclaimUndeliveredSteeredMessages(): void {
     // Steering only accepts text-only messages, so a steered message never
     // carries extra tools.
     extraTools: undefined,
-    onTextDelta: undefined,
+    onTextDelta: steered.client?.onTextDelta,
     targetAgentId: undefined,
     participant: steered.participant,
     senderLabel: undefined,
     addressedToBot: undefined,
+    clientSteeringHandle: steered.client?.handle,
     retries: 0,
     savedUserMessage: undefined,
-    resolve: () => undefined,
-    reject: () => undefined,
+    resolve: steered.client?.resolve ?? (() => undefined),
+    reject: steered.client?.reject ?? (() => undefined),
   }));
   queue.unshift(...entries);
 }
@@ -458,6 +496,10 @@ async function processQueue(): Promise<void> {
         : undefined;
       let response: string;
       try {
+        // Pi drains steering "all" at once before the next model request, so
+        // corrections that pile up during a tool run reach the model together.
+        // Every other turn keeps Pi's default so owner steering is unchanged.
+        queueAgent!.steeringMode = entry.clientSteeringHandle !== undefined ? "all" : "one-at-a-time";
         response = await handlePrompt(queueAgent!, queuePool!, entry.message, queueConfig!, routing, entry.source, entry.attachments, savedUserMessage, entry.participant, recordSteeredMessageDelivered, entry.extraTools, recordSavedUserMessage, entry.onTextDelta);
       } finally {
         stopTyping();
@@ -465,6 +507,7 @@ async function processQueue(): Promise<void> {
         // success, abort and error alike, and before the retry sleep rather
         // than after it.
         reclaimUndeliveredSteeredMessages();
+        queueAgent!.steeringMode = "one-at-a-time";
       }
       forwardSubagentFinalMessage(routing, response);
       entry.resolve(response);
@@ -536,6 +579,7 @@ export function enqueueMessage(
   addressedToBot?: boolean,
   extraTools?: AgentTool[],
   onTextDelta?: TextDeltaCallback,
+  clientSteeringHandle?: ClientSteeringHandle,
 ): Promise<string> {
   // Recorded before the /stop and steering paths, which return without queueing
   // anything, so every message from the owner counts, whatever it says.
@@ -589,14 +633,57 @@ export function enqueueMessage(
       content: [{ type: "text", text: formatted }],
       timestamp: Date.now(),
     };
-    steeredMessages.push({ text: message, source, sender, participant });
+    steeredMessages.push({ text: message, source, sender, participant, client: undefined });
     queueAgent!.steer(agentMessage);
     log.info(`[stavrobot] Steering agent with message from ${source ?? "cli"}.`);
     return Promise.resolve("Message received, steering the current request.");
   }
 
+  // OpenAI API clients opt in to steering with a request header, so only an
+  // opted-in request whose device matches the opted-in turn it would join may
+  // steer. The running request must still be connected: if its client is gone
+  // nobody would see the correction applied, so the message takes the normal
+  // queue path instead.
+  if (
+    clientSteeringHandle !== undefined &&
+    sender !== undefined &&
+    message !== undefined &&
+    processing &&
+    queueAgent!.state.isStreaming &&
+    !hasAttachments &&
+    !hasExtraTools &&
+    source === "openai-api" &&
+    currentEntry !== undefined &&
+    currentEntry.clientSteeringHandle !== undefined &&
+    currentEntry.source === "openai-api" &&
+    currentEntry.sender === sender &&
+    currentEntry.clientSteeringHandle.isOpen()
+  ) {
+    const formatted = formatUserMessage(message, "openai-api", sender);
+    const agentMessage: AgentMessage = {
+      role: "user",
+      content: [{ type: "text", text: formatted }],
+      timestamp: Date.now(),
+    };
+    const steeredText = message;
+    const steeredSender = sender;
+    const steeredHandle = clientSteeringHandle;
+    const promise = new Promise<string>((resolve, reject) => {
+      steeredMessages.push({
+        text: steeredText,
+        source,
+        sender: steeredSender,
+        participant,
+        client: { handle: steeredHandle, onTextDelta, resolve, reject },
+      });
+    });
+    queueAgent!.steer(agentMessage);
+    log.info(`[stavrobot] Steering OpenAI API turn with correction from ${sender}.`);
+    return promise;
+  }
+
   return new Promise<string>((resolve, reject) => {
-    queue.push({ message, source, sender, attachments, extraTools, onTextDelta, targetAgentId, participant, senderLabel, addressedToBot, retries: 0, savedUserMessage: undefined, resolve, reject });
+    queue.push({ message, source, sender, attachments, extraTools, onTextDelta, targetAgentId, participant, senderLabel, addressedToBot, clientSteeringHandle, retries: 0, savedUserMessage: undefined, resolve, reject });
     if (!processing) {
       void processQueue();
     }
