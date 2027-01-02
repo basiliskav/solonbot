@@ -125,6 +125,8 @@ describe("Telegram approval buttons", () => {
     { description: "another user taps in their own private chat", overrides: { fromId: 7, chat: { id: 7, type: "private" } } },
     { description: "the data names a duration that does not exist", overrides: { data: "ignored:forever" } },
     { description: "the data is not a string", overrides: { data: { requestId: "ignored", duration: "hour" } } },
+    { description: "the data has more than one colon", overrides: { data: `${"a".repeat(32)}:extra:hour` } },
+    { description: "the request id is not 32 lowercase hexadecimal characters", overrides: { data: `${"A".repeat(32)}:hour` } },
   ])("creates no grant and reaches neither the agent nor the queue when $description", async ({ overrides }) => {
     const modules = await loadFresh();
     const request = await pendingRequest(modules);
@@ -190,6 +192,41 @@ describe("Telegram approval buttons", () => {
     ]);
   });
 
+  it("denies the request, creates no grant, tells only the agent, and replaces the buttons with Denied. when the owner taps Deny", async () => {
+    const modules = await loadFresh();
+    const request = await pendingRequest(modules);
+
+    await modules.telegram.handleTelegramUpdate(tap(request.id, { data: `${request.id}:deny` }), CONFIG, BOT);
+    await vi.waitFor(() => expect(telegramCalls(modules, "editMessageText")).toHaveLength(1));
+
+    expect(modules.approvals.listPendingApprovalRequests()).toEqual([]);
+    expect(modules.approvals.listApprovalGrants()).toEqual([]);
+    expect(modules.send).toHaveBeenCalledTimes(1);
+    expect(modules.send).toHaveBeenCalledWith(
+      expect.stringContaining("The owner declined tool \"shell\" (plugin \"myplugin\")"),
+      1,
+    );
+    expect(mocks.enqueueMessage).not.toHaveBeenCalled();
+    expect(telegramCalls(modules, "answerCallbackQuery")).toEqual([{ callback_query_id: "query-1", text: "Denied." }]);
+    expect(telegramCalls(modules, "editMessageText")).toEqual([
+      { chat_id: OWNER_ID, message_id: 77, text: `${MESSAGE_TEXT}\n\nDenied.` },
+    ]);
+  });
+
+  it("refuses a Deny callback from another user and keeps the request pending", async () => {
+    const modules = await loadFresh();
+    const request = await pendingRequest(modules);
+
+    await modules.telegram.handleTelegramUpdate(tap(request.id, { fromId: 7, data: `${request.id}:deny` }), CONFIG, BOT);
+    await vi.waitFor(() => expect(telegramCalls(modules, "answerCallbackQuery")).toHaveLength(1));
+
+    expect(modules.fetchCalls).toHaveLength(1);
+    expect(modules.approvals.listPendingApprovalRequests().map((pending) => pending.id)).toEqual([request.id]);
+    expect(modules.approvals.listApprovalGrants()).toEqual([]);
+    expect(modules.send).not.toHaveBeenCalled();
+    expect(mocks.enqueueMessage).not.toHaveBeenCalled();
+  });
+
   it("answers with the failure and keeps the request when approve() throws, so the poll loop moves on", async () => {
     const modules = await loadFresh();
     const request = await pendingRequest(modules);
@@ -212,11 +249,11 @@ describe("Telegram approval buttons", () => {
     expect(modules.approvals.listApprovalGrants()).toEqual([]);
   });
 
-  it("removes the buttons and creates no grant when the request is unknown", async () => {
+  it.each(["hour", "deny"])("removes the buttons and creates no grant when the request is unknown and the action is %s", async (action) => {
     const modules = await loadFresh();
     const request = await pendingRequest(modules);
 
-    await modules.telegram.handleTelegramUpdate(tap("b".repeat(32)), CONFIG, BOT);
+    await modules.telegram.handleTelegramUpdate(tap("b".repeat(32), { data: `${"b".repeat(32)}:${action}` }), CONFIG, BOT);
     await vi.waitFor(() => expect(telegramCalls(modules, "editMessageReplyMarkup")).toHaveLength(1));
 
     expect(modules.approvals.listApprovalGrants()).toEqual([]);

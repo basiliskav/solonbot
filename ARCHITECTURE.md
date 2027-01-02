@@ -837,11 +837,9 @@ calls like it for a while. The first plugin to use this is the sysadmin plugin, 
 
 - **Manifest field.** A tool opts in with an `approval` field in its tool manifest
   (`/plugins/<plugin>/<tool>/manifest.json`). There are two forms:
-  - `{}` approves the tool as a whole. Every call of the tool shares one pending
-    request, and a grant covers every call of the tool.
+  - `{}` approves the tool as a whole. A grant covers every call of the tool.
   - `{ "parameter": "<name>" }` approves the tool per value of one of its declared
-    parameters. Calls with the same value of that parameter share one pending request,
-    and a grant covers every call with that value.
+    parameters. A grant covers every call with that value.
   Any other key in the field, a `parameter` that the tool does not declare, or a field
   that is not an object makes the app refuse the call with an error. The app does not
   guess what a malformed field means. A tool that declares `approval` and also a
@@ -857,8 +855,8 @@ calls like it for a while. The first plugin to use this is the sysadmin plugin, 
   item is checked on its own. `checkApproval` takes a required `origin`: the agent
   (`{ kind: "agent" }`) or a script (`{ kind: "script", scriptName }`), so a script's
   call is recorded as such and can be answered differently. The pending request keeps
-  the origin of the call that created it; if the agent and a script ask for the same
-  plugin, tool and scope, the first origin wins.
+  the origin of the call that created it; if the agent and a script make the same call
+  while it is pending, the first origin wins.
 - **Not gated.** The tools of an MCP plugin are never gated, whatever their manifest
   holds.
 - **Grants file.** A grant is the record that the owner approved a call. Grants are
@@ -904,11 +902,18 @@ calls like it for a while. The first plugin to use this is the sysadmin plugin, 
   "Approving by a reaction on Signal"). It is not in the list of pending requests, not in any log line, not in any error text and not in any
   message to the agent. When a notification fails, the reason the transport gives is
   sent to the agent with the secret cut out, because a transport's error message can
-  echo the message it could not send. There is at most one pending request per plugin, tool and scope. A second
-  call for the same scope and the same parameters gets the same wait text and does
-  not notify the owner again. A second call for the same scope with other parameters
-  is not shown to the owner; its result tells the agent that another call is already
-  waiting.
+  echo the message it could not send. A pending request is per call: it is keyed by
+  plugin, tool, scope parameter and scope value and the call's exact parameters,
+  compared as sorted JSON like a `once` grant. An identical repeated call from an
+  agent or a script shares that request, awaits the same decision and does not notify
+  the owner again. A call with other parameters, even for the same scope, gets its own
+  request, secret and notification. Each plugin and tool has at most 10 pending
+  requests at once, across all scopes and agents. A new call over that cap is refused
+  with a tool error that says too many calls of the tool are waiting and that the
+  agent must wait for the owner to answer them; the request is not added and the
+  owner is not notified. Pending requests expire one day after they were created.
+  Expired requests are pruned lazily on every access that reads or searches the list
+  (check, list, find, approve, deny), with no timer and no message to the agent.
 - **Durations and matching.** The owner picks one of four durations when approving:
 
   | Duration | A grant covers | Expires |
@@ -938,9 +943,10 @@ calls like it for a while. The first plugin to use this is the sysadmin plugin, 
   while the notification is still being sent: it waits for the outcome of the
   notification, so it is told to wait only if the owner was in fact asked, and
   gets the error if the notification fails. The rest of the text tells the agent that this is a wait, not a refusal,
-  and asks it not to call the tool again for that scope until the approval message
-  arrives, not to do the task another way, and to end its turn and tell the person that
-  the owner's approval is pending. The call returns at once instead of blocking because
+  asks it not to call the tool again with those parameters until the owner answers,
+  notes that the owner may approve or decline the call, says not to do the task
+  another way, and asks it to end its turn and tell the person that the owner's
+  approval is pending. The call returns at once instead of blocking because
   the queue runs one turn at a time, and a blocked call would stall every other
   message. A malformed `approval` field, a missing scope value, or a notification the
   owner could not receive is returned as a tool error instead. That includes the case
@@ -966,10 +972,24 @@ calls like it for a while. The first plugin to use this is the sysadmin plugin, 
   the agent to make the call again with exactly the same parameters and then continue
   the waiting task. For a script's call it names the script, tells the agent not to
   make the call itself because the script makes it on its next run, and says the agent
-  can run the script again if it was testing it with `manage_scripts run`. The message
-  goes through the queue like any other message, so it starts a new turn for that agent
-  once the queue is free. Neither function waits for that turn, and a grant stays in
-  place when its message cannot be delivered; the failure is logged.
+  can run the script again if it was testing it with `manage_scripts run`. When an
+  `hour`, `day` or `always` grant is written, every other pending request that the new
+  grant covers (same plugin, tool, scope parameter and scope value) is removed too,
+  and each gets its own approval message for its agent. A `once` grant covers only its
+  own request. The message goes through the queue like any other message, so it starts
+  a new turn for that agent once the queue is free. Neither function waits for that
+  turn, and a grant stays in place when its message cannot be delivered; the failure
+  is logged.
+- **Deny.** `deny(requestId)` and `denyWithSecret(secret)` (the secret compared like
+  `approveWithSecret`) each remove one pending request, write no grant, and queue a
+  message for the agent that made the call. For an agent's call it says the owner
+  declined the tool with those parameters, not to call it again with them, not to do
+  the task another way, and to tell the person who asked. For a script's call it says
+  the owner declined the call the script made and that it was not run. The message is
+  fire and forget like the approval message. A denial only removes access, so the web
+  path accepts either the request id or the secret: the approvals page denies a call
+  from its list by id, while the secret form is for the notification link and the
+  Signal bridge.
 - **Notification channel.** `notifyOwnerOfApprovalRequest` (`src/approval-notifier.ts`)
   sends the request to the owner on one channel, chosen by `chooseOwnerChannel`
   (`src/owner-channel.ts`). It uses the channel the owner last sent a direct message
@@ -982,8 +1002,9 @@ calls like it for a while. The first plugin to use this is the sysadmin plugin, 
   approval check drops the request and returns a tool error (see "Wait result").
   Otherwise the function returns the channel it used, and the wait text names it.
 - **Notification text.** The message holds a title, the agent's name, the plugin and
-  tool, one line per parameter, what each duration covers, and the link
-  `<publicHostname>/approvals#<secret>`, where `<secret>` is the request's secret. A
+  tool, one line per parameter, what each duration covers, the link
+  `<publicHostname>/approvals#<secret>`, where `<secret>` is the request's secret, and
+  a line that says the owner can deny the call from that link. A
   browser never sends the fragment of a URL to the server, so the secret is not in
   any request to the app and not in a request log. `approvalsLink()` and
   `redactApprovalLinks()` in `src/approval-link.ts`, which imports nothing, define
@@ -1000,7 +1021,7 @@ calls like it for a while. The first plugin to use this is the sysadmin plugin, 
   value, because the names are keys of the call that the agent chooses. Each
   value is cut at 1500 characters. When a value is cut or a parameter line is dropped, the message
   says that the call is too long to show in full here and that the owner must open
-  the link to see it and approve. The text holds parameter values the agent
+  the link to see it and approve or deny it. The text holds parameter values the agent
   supplied, so it is sent in a form that is not parsed as markup, as far as each
   channel allows:
   - Telegram: with no parse mode.
@@ -1015,43 +1036,45 @@ calls like it for a while. The first plugin to use this is the sysadmin plugin, 
   On Telegram, when the text is still longer than 4096 characters after every
   parameter line was dropped (for example after a very long agent name), the
   bot sends a fixed notice with only the link and no buttons. That link ends with the
-  secret like every other link, so the request stays pending and can be approved on
-  the approvals page.
-- **Telegram buttons.** On Telegram the message carries four inline buttons, one per
-  duration, in two rows, only when it shows the whole call. A message that cut a
-  value or dropped a parameter line is sent without buttons, because a button would
-  approve a call that the owner could not see in full. The polling loop asks Telegram for `message` and
+  secret like every other link, so the request stays pending and can be approved or
+  denied on the approvals page.
+- **Telegram buttons.** On Telegram the message carries five inline buttons: one per
+  duration in two rows, and a Deny button in a row of its own below them, only when
+  it shows the whole call. A message that cut a value or dropped a parameter line is
+  sent without buttons, because a button would approve or deny a call that the owner
+  could not see in full. The polling loop asks Telegram for `message` and
   `callback_query` updates (`allowed_updates` in `src/telegram.ts`), and a callback
   never reaches the queue. `handleTelegramApprovalCallback` (`src/telegram-approval.ts`)
   runs only when all of these hold, and answers every callback with a text either way:
   - The user who tapped is one of the owner's Telegram identities in `[owner]`.
   - The message that holds the button is in a private chat whose chat ID is also one
     of the owner's Telegram identities.
-  - The callback data is a request ID and one of the four durations, separated by a
-    colon. The data is parsed, never trusted. The buttons carry the request ID and
-    not the secret. The approval by ID is allowed on this path only because the two
-    checks above prove that the owner tapped a button in the owner's own private
-    chat, which a page the agent published cannot do.
+  - The callback data is a 32-character lowercase hexadecimal request ID and one of
+    the four durations or `deny`, separated by exactly one colon. The data is parsed,
+    never trusted. The buttons carry the request ID and not the secret. Approving or
+    denying by ID is allowed on this path
+    only because the two checks above prove that the owner tapped a button in the
+    owner's own private chat, which a page the agent published cannot do.
   A callback whose `from` or `message` is missing or not an object, or whose message
   has no `chat`, is answered when it has an id and then ignored. The fields are
   checked before they are read, so a malformed callback cannot throw out of the
   handler and leave the poll loop fetching the same update.
-  After an approval the bot appends the outcome to the message, or only removes the
-  buttons when Telegram sent the message without its text. When the request is no
-  longer pending, the buttons are removed. When the grants file cannot be read or
-  written, the callback is answered with the error and the buttons stay, so the owner
-  can tap again after repairing the file.
-- **Signal reactions.** On Signal the owner approves by reacting to the notification
-  instead. The message names the reaction for each duration. The secret is in the link
-  of the message, where the owner reads it, and the app also passes it to the Signal
-  bridge in the `approvalSecret` field of the bridge's `/send` request, so that the
-  bridge can approve the request on a reaction. The legend and the secret are sent only
-  with a complete message, for the reason the Telegram buttons have, and only when the
-  text with the legend is at most 2000 UTF-8 bytes (see "Approving by a reaction on
-  Signal"). Any other notification on Signal says that reactions do not work on it.
-  `always` stays on the link. The checks the bridge makes on a
-  reaction, and the reaction it sends back with the outcome, are in "Approving by a
-  reaction on Signal".
+  After an approval or a denial the bot appends the outcome to the message, or only
+  removes the buttons when Telegram sent the message without its text. When the
+  request is no longer pending, the buttons are removed. When the grants file cannot
+  be read or written, an approval callback is answered with the error and the buttons
+  stay, so the owner can tap again after repairing the file.
+- **Signal reactions.** On Signal the owner approves or denies by reacting to the
+  notification instead. The message names the reaction for each duration and for
+  denying. The secret is in the link of the message, where the owner reads it, and the
+  app also passes it to the Signal bridge in the `approvalSecret` field of the bridge's
+  `/send` request, so that the bridge can approve or deny the request on a reaction.
+  The legend and the secret are sent only with a complete message, for the reason the
+  Telegram buttons have, and only when the text with the legend is at most 2000 UTF-8
+  bytes (see "Approving by a reaction on Signal"). Any other notification on Signal
+  says that reactions do not work on it. `always` stays on the link, which also denies.
+  The checks the bridge makes on a reaction, and the reaction it sends back with the
+  outcome, are in "Approving by a reaction on Signal".
 - **Why the web approval needs a secret.** The agent can publish pages with
   `manage_pages`, and they are served at `/pages/...`, on the same origin as the web
   interface and the API. Authentication is HTTP Basic, which the browser attaches to
@@ -1064,11 +1087,11 @@ calls like it for a while. The first plugin to use this is the sysadmin plugin, 
   script cannot read, because it is given only to the owner, inside the notification
   message, and is shown nowhere else. On Signal, the app also passes the secret to
   the Signal bridge, in the `approvalSecret` field of the `/send` request by which the
-  app has the bridge send the notification. The bridge uses it only to approve the
+  app has the bridge send the notification. The bridge uses it to approve or deny the
   request when the owner reacts to that message, and only when the notification is
   complete and fits an inline Signal message. For an oversized notification the app
   sends the full text, with its link, but withholds `approvalSecret`, so a reaction
-  to that message does nothing and the owner approves through the link.
+  to that message does nothing and the owner approves or denies through the link.
 - **What the secret does not stop.** The secret separates the owner's approval from a
   script on an agent page. It does not isolate agent pages from the owner's session.
   Until they are isolated (a sandbox header or a separate origin), a script on such a
@@ -1109,19 +1132,20 @@ calls like it for a while. The first plugin to use this is the sysadmin plugin, 
   name, which the agent chooses as a key of the call. Each request also shows the
   same one-line escaped form of the call that the notification shows. The Settings
   screen links to the page. The page reloads its data every 5 seconds. The page and
-  its four endpoints require the app password; none is in `isPublicRoute()`. The page
+  its five endpoints require the app password; none is in `isPublicRoute()`. The page
   builds its HTML from `createElement` and `textContent` and never uses `innerHTML`,
   because the agent and the plugin supply the strings it shows.
   - The page opened from the Settings screen, without a secret in its address, shows
-    the list of waiting requests without approve buttons, with the text "Open the
-    link in the approval message to approve.", and the list of grants with their
-    Revoke buttons.
+    the list of waiting requests: approve buttons are absent, the text says "Open the
+    link in the approval message to approve.", and every request has a Deny button,
+    followed by the list of grants with their Revoke buttons.
   - The page opened from the notification link, `.../approvals#<secret>`, shows the
     one request the secret belongs to above the lists, with four approve buttons
-    (This time, 1 hour, 1 day, Always). The page sends the secret to the server only
-    in the body of a POST, never in a query string or a path, which would end up in a
-    request log. After the approval, or when the secret belongs to no waiting
-    request, that place says "This request is no longer waiting.".
+    (This time, 1 hour, 1 day, Always) and a Deny button next to them. The page sends
+    the secret to the server only in the body of a POST, never in a query string or a
+    path, which would end up in a request log. After an approval or a denial, or when
+    the secret belongs to no waiting request, that place says "This request is no
+    longer waiting.".
   - The page script reads the secret from the fragment once, at start, and replaces
     the address of the tab with `/approvals` (no fragment) at once through
     `history.replaceState`. Otherwise the link would stay in the history of the tab,
@@ -1146,10 +1170,11 @@ calls like it for a while. The first plugin to use this is the sysadmin plugin, 
     64-character hexadecimal secret needed that bridging, because a mail
     program could wrap it. The cost of the unbroken rule is that a secret with
     a space or a line break inside it is redacted only up to that break. The
-    secret is ten characters and the link is the last line of the message, so
+    secret is ten characters and the link is near the end of the message, so
     this is accepted.
   - Revoking needs no secret. A revoke only removes access, so a page acting as the
-    owner can do no more than take approvals away.
+    owner can do no more than take approvals away. Denying by id from the list needs
+    no secret for the same reason.
   - `GET /api/approvals` returns `{ pending, grants }`. A pending request holds `id`,
     `plugin`, `tool`, `parameter`, `scope`, `parameters` (a list of
     `{ name, value, escaped }`: the whole value, with only zero-width and
@@ -1172,6 +1197,13 @@ calls like it for a while. The first plugin to use this is the sysadmin plugin, 
     not a JSON object, `secret` is not a string or the duration is unknown, `415`
     when the content type is not `application/json`, and `500` with the error when
     the grants file could not be read or the grant could not be written.
+  - `POST /api/approvals/deny` takes a JSON object with exactly one of `id` (the
+    request's ID, used by the Deny button in the list) or `secret` (the notification
+    link's secret, for the secret view and the Signal bridge). It answers `200` with
+    `{ "denied": true }`, removes the pending request and writes no grant. It answers
+    `404` when no pending request matches, `400` when the body is not a JSON object or
+    does not hold exactly one string of `id` or `secret`, and `415` when the content
+    type is not `application/json`. The secret is never logged or returned.
   - `POST /api/approvals/revoke` takes `{ id }`, the grant's ID, and answers `200` with
     `{ "revoked": true }`. It answers `404` when no grant has that ID. A revoked grant
     stops matching calls at once.
@@ -2180,7 +2212,7 @@ stream callbacks and answers its own request.
 | `"coder"` | Coder agent callback |
 | `"plugin:<name>/<tool>"` | Async plugin tool callback |
 | `"agent"` | Main agent to subagent message, or a forwarded subagent final response |
-| `"approval"` | Approval message: tells the agent that made a pending call that the owner approved it (see "Approvals") |
+| `"approval"` | Approval or denial message: tells the agent that made a pending call what the owner decided (see "Approvals") |
 | `"upload"` | File upload trigger |
 
 Internal sources (`cli`, `cron`, `coder`, `plugin:*`, `upload`) route to the main agent
@@ -2418,26 +2450,27 @@ uses a 3 s connection timeout to keep a slow typing request from delaying `/send
 
 ### Approving by a reaction on Signal
 
-Signal has no buttons, so on Signal the owner can approve a pending request by reacting to
-its notification. The app and the bridge share the work:
+Signal has no buttons, so on Signal the owner can approve or deny a pending request by
+reacting to its notification. The app and the bridge share the work:
 
 - The app (`src/approval-notifier.ts`) sends the notification with `plainText` and, only
   when the message is complete (the same rule as the Telegram buttons: the whole call is
-  shown), adds one line naming the reaction for each duration and sends the secret in the
-  `approvalSecret` field of `/send`. The three reactions, compared after U+FE0F is
-  stripped, are `👍` for `once`, `🕐` for `hour` and `📅` for `day`. `always` is not
-  available as a reaction; the owner approves it through the link. An incomplete message
+  shown), adds one line naming the reaction for each duration and for denying, and sends
+  the secret in the `approvalSecret` field of `/send`. The four reactions, compared after
+  U+FE0F is stripped, are `👍` for `once`, `🕐` for `hour`, `📅` for `day` and `👎` to
+  deny. `always` is not available as a reaction; the owner approves it through the link.
+  An incomplete message
   has a line saying that reactions do not work on it in place of the reaction line, and no
   `approvalSecret`, and so does a complete one whose text
   with the reaction line is longer than 2000 UTF-8 bytes: signal-cli 0.14.5 moves the
   text of a longer message out of the inline body, and a reaction to it cannot be
   matched to the message the bridge sent. The app withholds `approvalSecret` for such
   a notification, so a reaction to it does nothing, but still sends the whole text with
-  its link, which Signal delivers as a long message, so the owner can still approve
-  through the link. The lock on the bridge's map is held only for the map itself, never
-  during a call to signal-cli or the app, and an approval removes its entry with a
+  its link, which Signal delivers as a long message, so the owner can still approve or
+  deny through the link. The lock on the bridge's map is held only for the map itself,
+  never during a call to signal-cli or the app, and an answer removes its entry with a
   removal that tolerates the entry being gone, because the 100-entry bound can evict
-  it while the approval request is in flight.
+  it while the request is in flight.
 - For an inbound message whose `dataMessage.reaction` is an object, the bridge acts only
   when all of these hold, and otherwise logs the reason and ignores the event:
   - `dataMessage` has no `groupInfo`.
@@ -2448,19 +2481,19 @@ its notification. The app and the bridge share the work:
   - `sourceNumber` or `sourceUuid` of the envelope equals the recipient stored with that
     timestamp.
   - `isRemove` is not true.
-  - The emoji, after U+FE0F is stripped, is one of the three above.
-- Then the bridge POSTs `{ secret, duration }` to `app:3000/api/approvals/approve` with a
-  JSON content type and its own Basic auth, the same as for `/chat`. No new endpoint is
-  involved and the secret is the only credential, so a reaction cannot be turned into an
-  approval by a timestamp or a request ID alone.
+  - The emoji, after U+FE0F is stripped, is one of the four above.
+- Then, for an approval, the bridge POSTs `{ secret, duration }` to
+  `app:3000/api/approvals/approve`, and for a denial it POSTs `{ secret }` to
+  `app:3000/api/approvals/deny`, both with a JSON content type and its own Basic auth,
+  the same as for `/chat`. The secret is the only credential, so a reaction cannot be
+  turned into an approval or a denial by a timestamp or a request ID alone.
 - A `200` makes the bridge send a `✅` reaction on the notification and a `404` a `❌`
   one (the request is no longer waiting), both with signal-cli's `sendReaction`, with
   `recipient` set to the stored recipient, `targetAuthor` to the bot's number and
   `targetTimestamp` to the notification's timestamp. In both cases the map entry is
-  dropped, so one reaction approves at most once. Any other status or a failed request
+  dropped, so one reaction is answered at most once. Any other status or a failed request
   is logged and leaves the entry in place, so the owner can react again after the fault
-  is fixed. Removing a reaction, a reaction that denies, and a reaction in WhatsApp or
-  email are not supported.
+  is fixed. Removing a reaction, and reactions on WhatsApp or email, are not supported.
 
 ---
 

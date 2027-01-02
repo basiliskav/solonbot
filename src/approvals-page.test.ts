@@ -199,6 +199,7 @@ describe("GET /api/approvals", () => {
     expect(response.body).not.toContain("alert(1)");
     expect(response.body).not.toMatch(/innerHTML|outerHTML|insertAdjacentHTML|document\.write/);
     expect(response.body).toContain("textContent");
+    expect(response.body).toContain('"/api/approvals/deny"');
   });
 });
 
@@ -246,6 +247,108 @@ describe("POST /api/approvals/request", () => {
     expect(response.statusCode).toBe(status);
     expect(JSON.parse(response.body!).error).toBeTypeOf("string");
     expect(response.body).not.toContain(secret);
+  });
+});
+
+describe("POST /api/approvals/deny", () => {
+  it.each([
+    { name: "no id and no secret", body: {}, status: 400 },
+    { name: "both an id and a secret", body: { id: "pending", secret: "right" }, status: 400 },
+    { name: "a non-string id", body: { id: 7 }, status: 400 },
+    { name: "a non-string secret", body: { secret: 7 }, status: 400 },
+    { name: "a form content type", body: { id: "pending" }, status: 415, contentType: "application/x-www-form-urlencoded" },
+  ])("answers $name with $status and keeps the request pending", async ({ body, status, contentType }) => {
+    const { approvals, page } = await loadFresh(makePool());
+    const secret = await pendingSecret(approvals);
+    const [pending] = approvals.listPendingApprovalRequests();
+    const submitted = {
+      ...body,
+      id: body.id === "pending" ? pending.id : body.id,
+      secret: body.secret === "right" ? secret : body.secret,
+    };
+
+    const response = makeMockResponse();
+    await page.handleDenyRequest(
+      makeRequest(JSON.stringify(submitted), contentType === undefined ? {} : { "content-type": contentType }),
+      response as unknown as http.ServerResponse,
+    );
+
+    expect(response.statusCode).toBe(status);
+    expect(JSON.parse(response.body!).error).toBeTypeOf("string");
+    expect(response.body).not.toContain(secret);
+    expect(approvals.listPendingApprovalRequests().map((request) => request.id)).toEqual([pending.id]);
+    expect(approvals.listApprovalGrants()).toEqual([]);
+  });
+
+  it.each([
+    { name: "an unknown id", body: { id: "0".repeat(32) } },
+    { name: "an unknown secret", body: { secret: "0".repeat(10) } },
+    { name: "the request id instead of the secret", body: { secret: "pending" } },
+  ])("answers $name with 404", async ({ body }) => {
+    const { approvals, page } = await loadFresh(makePool());
+    await pendingSecret(approvals);
+    const [pending] = approvals.listPendingApprovalRequests();
+    const submitted = { ...body, secret: body.secret === "pending" ? pending.id : body.secret };
+
+    const response = makeMockResponse();
+    await page.handleDenyRequest(makeRequest(JSON.stringify(submitted)), response as unknown as http.ServerResponse);
+
+    expect(response.statusCode).toBe(404);
+    expect(JSON.parse(response.body!).error).toBeTypeOf("string");
+    expect(approvals.listPendingApprovalRequests().map((request) => request.id)).toEqual([pending.id]);
+  });
+
+  it("does not log a secret submitted in the id field", async () => {
+    const { approvals, page } = await loadFresh(makePool());
+    const secret = await pendingSecret(approvals);
+    const logged: string[] = [];
+    const spies = (["log", "info", "warn", "error", "debug"] as const).map((name) => vi.spyOn(console, name).mockImplementation((...args: unknown[]) => {
+      logged.push(args.map(String).join(" "));
+    }));
+    const response = makeMockResponse();
+    try {
+      await page.handleDenyRequest(makeRequest(JSON.stringify({ id: secret })), response as unknown as http.ServerResponse);
+    } finally {
+      spies.forEach((spy) => spy.mockRestore());
+    }
+    expect(response.statusCode).toBe(404);
+    expect(logged.join("\n")).not.toContain(secret);
+  });
+
+  it("denies a waiting request by its id from the list, writes no grant, and answers the page without the secret", async () => {
+    const { approvals, page } = await loadFresh(makePool());
+    const secret = await pendingSecret(approvals);
+    const [pending] = approvals.listPendingApprovalRequests();
+
+    const response = makeMockResponse();
+    await page.handleDenyRequest(
+      makeRequest(JSON.stringify({ id: pending.id })),
+      response as unknown as http.ServerResponse,
+    );
+
+    expect(response.statusCode).toBe(200);
+    expect(JSON.parse(response.body!)).toEqual({ denied: true });
+    expect(response.body).not.toContain(secret);
+    expect(approvals.listPendingApprovalRequests()).toEqual([]);
+    expect(approvals.listApprovalGrants()).toEqual([]);
+    expect(fs.existsSync(approvalsPath)).toBe(false);
+  });
+
+  it("denies a waiting request by its secret, as the Signal bridge will, and the same secret then names no request", async () => {
+    const { approvals, page } = await loadFresh(makePool());
+    const secret = await pendingSecret(approvals);
+
+    const response = makeMockResponse();
+    await page.handleDenyRequest(
+      makeRequest(JSON.stringify({ secret })),
+      response as unknown as http.ServerResponse,
+    );
+
+    expect(response.statusCode).toBe(200);
+    expect(JSON.parse(response.body!)).toEqual({ denied: true });
+    expect(response.body).not.toContain(secret);
+    expect(approvals.listPendingApprovalRequests()).toEqual([]);
+    expect(approvals.listApprovalGrants()).toEqual([]);
   });
 });
 

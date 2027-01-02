@@ -561,6 +561,9 @@ These require auth.
   `id` is not accepted: the `pending` list is readable by any page on this origin,
   so only the secret proves that the request comes from the owner. `404` if no
   waiting call has that secret. No approval is given in that case.
+- `POST /api/approvals/deny`: body `{ "id": "<request id>" }` or
+  `{ "secret": "<secret from the approval message>" }`. Declines the waiting call.
+  `404` if no waiting call matches.
 - `POST /api/approvals/revoke`: body `{ "id": "<grant id>" }`. Takes back an
   approval. `404` if no approval has that ID. Revoking needs no secret, because it
   only takes an approval away.
@@ -944,6 +947,19 @@ You choose how long an approval lasts:
   until the approval expires.
 
 Once you approve, the bot gets a message that asks it to make the same call again.
+An approval for 1 hour, 1 day or Always also answers the other waiting calls that it
+covers, and the bot gets a message for each of them.
+
+Each call with different parameters waits on its own and gets its own message, so one
+waiting call does not hold back the others. At most 10 calls of one tool can wait at a
+time; a call over that limit is refused with an error and you get no message. A waiting
+call that you do not answer is forgotten after one day.
+
+To decline a call, tap **Deny** on Telegram, react with 👎 on Signal, or press **Deny**
+next to the call on `/approvals`. Only the **Deny** button in the `/approvals` list
+works without a secret, because it only stops a call; denying from the link or by a
+Signal reaction needs the secret. The bot gets a message that you declined the call
+and that it must not try it again or do the task another way.
 
 To see the calls that wait and the approvals you have given, open `/approvals` from
 `/settings`. To take back an approval, press **Revoke** next to it there. The next

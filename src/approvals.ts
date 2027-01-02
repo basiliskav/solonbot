@@ -8,6 +8,13 @@ const APPROVALS_PATH = process.env.APPROVALS_PATH ?? "approvals.json";
 const ONCE_GRANT_LIFETIME_MS = 10 * 60 * 1000;
 const HOUR_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * HOUR_MS;
+// A pending request is dropped after this long without an answer, so a request
+// the owner never sees cannot sit on the list forever. It is pruned lazily on
+// the next access rather than by a timer.
+const PENDING_REQUEST_LIFETIME_MS = DAY_MS;
+// A tool with many waiting calls could flood the owner with notifications, so
+// calls over this cap are refused until the owner answers some of them.
+const MAX_PENDING_REQUESTS_PER_TOOL = 10;
 // How long a notification to the owner may take before it counts as failed.
 const NOTIFICATION_DEADLINE_MS = 30 * 1000;
 
@@ -108,13 +115,16 @@ const CHANNEL_LABELS: Partial<Record<ChannelName, string>> = { telegram: "Telegr
 export type ApprovalDecision =
   | { outcome: "run" }
   | { outcome: "wait"; text: string }
-  | { outcome: "other_call"; text: string }
   // The call was refused, or the owner could not be asked. The text is a tool error.
   | { outcome: "error"; text: string };
 
 export type ApproveResult =
   | { approved: true; grant: ApprovalGrant }
   | { approved: false; reason: "not_pending" };
+
+export type DenyResult =
+  | { denied: true }
+  | { denied: false; reason: "not_pending" };
 
 export type RevokeResult = { revoked: true } | { revoked: false; reason: "not_found" };
 
@@ -158,17 +168,28 @@ function publicRequest(request: PendingRequest): PendingApprovalRequest {
 }
 
 export function listPendingApprovalRequests(): PendingApprovalRequest[] {
+  pruneExpiredRequests();
   return pendingRequests.map(publicRequest);
 }
 
 // Finds the pending request a secret belongs to, for the approvals page to show
 // that one call. Returns the request without its secret.
 export function findPendingApprovalRequest(secret: string): PendingApprovalRequest | null {
+  pruneExpiredRequests();
   const request = pendingRequests.find((candidate) => secretMatches(candidate, secret));
   if (request === undefined) {
     return null;
   }
   return publicRequest(request);
+}
+
+function pruneExpiredRequests(): void {
+  const now = Date.now();
+  for (let index = pendingRequests.length - 1; index >= 0; index--) {
+    if (pendingRequests[index].createdAt + PENDING_REQUEST_LIFETIME_MS <= now) {
+      pendingRequests.splice(index, 1);
+    }
+  }
 }
 
 export function listApprovalGrants(): ApprovalGrant[] {
@@ -362,36 +383,22 @@ function scopePhrase(request: ApprovalScope): string {
   return request.parameter === null ? "" : ` for ${request.parameter} "${request.scope}"`;
 }
 
-function waitText(request: ApprovalScope, firstLine: string, lastLine: string): string {
-  const phrase = scopePhrase(request);
+function waitText(firstLine: string, lastLine: string): string {
   return [
     firstLine,
     "This is a wait, not a refusal.",
-    `- Do not call this tool again${phrase} until you get the approval message.`,
+    "- Do not call this tool again with these parameters until you get the owner's answer.",
+    "- The owner may approve or decline this call.",
     "- Do not try to do this task in another way.",
     "- End your turn now. Tell the person who asked that you are waiting for the owner's approval.",
     lastLine,
   ].join("\n");
 }
 
-function newRequestText(request: ApprovalScope, channel: ChannelName): string {
+function newRequestText(channel: ChannelName): string {
   return waitText(
-    request,
     `Not run yet. This call needs the owner's approval, and the owner has been asked on ${CHANNEL_LABELS[channel]}.`,
     "When the owner approves, you will get a message. Then make the same call again with the same parameters.",
-  );
-}
-
-// The approval the agent will get is for the call that is already waiting, not
-// for this one. That approval cannot let this call through unless it covers any
-// call for the scope, so repeating this call is safe and is the only way to
-// have it run.
-function otherCallText(request: ApprovalScope): string {
-  const waitingFor = request.parameter === null ? "A different call of this tool" : `A different call${scopePhrase(request)}`;
-  return waitText(
-    request,
-    `Not run yet. ${waitingFor} is already waiting for the owner's approval. This call was not shown to the owner.`,
-    "When the owner approves, you will get a message. Then make this call again with the same parameters.",
   );
 }
 
@@ -457,25 +464,41 @@ export async function checkApproval(check: ApprovalCheck): Promise<ApprovalDecis
     return { outcome: "run" };
   }
 
-  // The scope parameter's name is part of what a request covers, as it is for
-  // a grant. A request made before the manifest changed its approval parameter
-  // must not block the scope that the tool has now.
+  pruneExpiredRequests();
+
+  // A pending request is one call: the same plugin, tool, scope parameter and
+  // exact parameters. The scope parameter's name is part of it, as it is for a
+  // grant, so a request made before the manifest changed its approval
+  // parameter does not match a call of the tool as it is now.
+  const canonicalParameters = canonicalJson(check.parameters);
   const existing = pendingRequests.find(
-    (request) => request.plugin === check.plugin && request.tool === check.tool && request.parameter === parameter && request.scope === scope,
+    (request) =>
+      request.plugin === check.plugin &&
+      request.tool === check.tool &&
+      request.parameter === parameter &&
+      request.scope === scope &&
+      canonicalJson(request.parameters) === canonicalParameters,
   );
   if (existing !== undefined) {
-    if (canonicalJson(existing.parameters) === canonicalJson(check.parameters)) {
-      log.info(`[stavrobot] approvals: '${check.plugin}/${check.tool}' is still waiting on request ${existing.id}`);
-      if (existing.settlement === null) {
-        throw new Error(`Pending request ${existing.id} has no notification to settle.`);
-      }
-      // The first call may still be notifying the owner. Answering now would
-      // tell the agent to wait for an approval that cannot come if that
-      // notification then fails, so the same decision is awaited instead.
-      return existing.settlement;
+    log.info(`[stavrobot] approvals: '${check.plugin}/${check.tool}' is still waiting on request ${existing.id}`);
+    if (existing.settlement === null) {
+      throw new Error(`Pending request ${existing.id} has no notification to settle.`);
     }
-    log.info(`[stavrobot] approvals: '${check.plugin}/${check.tool}' called with other parameters while request ${existing.id} is pending`);
-    return { outcome: "other_call", text: otherCallText(existing) };
+    // The first call may still be notifying the owner. Answering now would
+    // tell the agent to wait for an approval that cannot come if that
+    // notification then fails, so the same decision is awaited instead.
+    return existing.settlement;
+  }
+
+  const waitingForTool = pendingRequests.filter((request) => request.plugin === check.plugin && request.tool === check.tool).length;
+  if (waitingForTool >= MAX_PENDING_REQUESTS_PER_TOOL) {
+    log.info(`[stavrobot] approvals: '${check.plugin}/${check.tool}' refused because ${waitingForTool} calls of it are already waiting`);
+    return {
+      outcome: "error",
+      text:
+        `Error: tool "${check.tool}" (plugin "${check.plugin}") was not run: too many calls of this tool are already waiting for the owner's approval. ` +
+        "You must wait for the owner to answer them before calling it again.",
+    };
   }
 
   const request: PendingRequest = {
@@ -519,7 +542,7 @@ async function settleNotification(check: ApprovalCheck, request: PendingRequest)
       deadline = setTimeout(() => reject(new Error(`the notification did not finish within ${NOTIFICATION_DEADLINE_MS / 1000} seconds`)), NOTIFICATION_DEADLINE_MS);
     });
     const channel = await Promise.race([notifier(request), expired]);
-    return { outcome: "wait", text: newRequestText(request, channel) };
+    return { outcome: "wait", text: newRequestText(channel) };
   } catch (error) {
     return notificationFailed(check, request, error);
   } finally {
@@ -535,16 +558,16 @@ async function settleNotification(check: ApprovalCheck, request: PendingRequest)
 function notificationFailed(check: ApprovalCheck, request: PendingRequest, error: unknown): ApprovalDecision {
   const index = pendingRequests.indexOf(request);
   if (index === -1) {
-    // approve() is what takes a request off the list while its notification
-    // is still being sent, and it has already told the agent to call again.
-    // The notification did not return, so no channel can be named.
+    // The request left the pending list while its notification was still being
+    // sent: the owner approved or denied it, or a covering grant closed it.
+    // The notification did not return, so no channel can be named, and this
+    // path cannot tell which answer it was.
     log.info(`[stavrobot] approvals: request ${request.id} stopped pending while its notification was being sent`);
     return {
       outcome: "wait",
       text: waitText(
-        request,
         "Not run yet. This call needs the owner's approval.",
-        "When the owner approves, you will get a message. Then make the same call again with the same parameters.",
+        "The owner has already answered, or will, and you will get a message with the answer. Do not call again before then.",
       ),
     };
   }
@@ -625,6 +648,17 @@ function approvedMessage(
   );
 }
 
+function deniedMessage(request: Pick<PendingApprovalRequest, "tool" | "plugin" | "parameters" | "origin">): string {
+  if (request.origin.kind === "script") {
+    return `The owner declined the call that script "${request.origin.scriptName}" made. The script call was not run.`;
+  }
+  return (
+    `The owner declined tool "${request.tool}" (plugin "${request.plugin}") with these parameters:\n` +
+    `${JSON.stringify(request.parameters, null, 2)}\n` +
+    "Do not call it again with them and do not try to do the task another way. Tell the person who asked."
+  );
+}
+
 // The two ways to approve are two functions, so that a handler for one path
 // cannot reach the other by mistake. The request id is known to the agent: the
 // approvals page lists it, and a page the agent published can read that list as
@@ -635,9 +669,10 @@ function approvedMessage(
 
 export async function approve(requestId: string, duration: ApprovalDuration): Promise<ApproveResult> {
   checkDuration(duration);
+  pruneExpiredRequests();
   const index = pendingRequests.findIndex((request) => request.id === requestId);
   if (index === -1) {
-    log.info(`[stavrobot] approvals: approve called for request ${requestId}, which is not pending`);
+    log.info("[stavrobot] approvals: approve called for a request id that matches no pending request");
     return { approved: false, reason: "not_pending" };
   }
   return approvePending(index, duration);
@@ -645,6 +680,7 @@ export async function approve(requestId: string, duration: ApprovalDuration): Pr
 
 export async function approveWithSecret(secret: string, duration: ApprovalDuration): Promise<ApproveResult> {
   checkDuration(duration);
+  pruneExpiredRequests();
   // Every pending request is compared, so the time taken does not show how close
   // a wrong secret is to the right one. A wrong secret is never logged, because
   // a log line must not hold a secret that is close to the right one either.
@@ -664,12 +700,21 @@ function checkDuration(duration: ApprovalDuration): void {
   }
 }
 
+// The agent's turn runs on the queue, which may be busy with the message that is
+// being answered right now, so the caller must not wait for the turn.
+function deliverDecisionMessage(sender: ApprovalMessageSender, message: string, agentId: number, description: string): void {
+  void sender(message, agentId).catch((error: unknown) => {
+    log.error(`[stavrobot] approvals: ${description} was not delivered: ${error instanceof Error ? error.message : String(error)}`);
+  });
+}
+
 async function approvePending(index: number, duration: ApprovalDuration): Promise<ApproveResult> {
   // Checked before anything changes, so a missing registration cannot leave a
   // grant written and the agent never told about it.
   if (messageSender === undefined) {
     throw new Error("No approval message sender is registered; call registerApprovalMessageSender at startup.");
   }
+  const sender = messageSender;
   // The grant is written before the request leaves the pending list, so a
   // write that fails leaves the request waiting: the owner can then approve
   // it again once the file can be written.
@@ -693,13 +738,60 @@ async function approvePending(index: number, duration: ApprovalDuration): Promis
 
   // The message holds the call and what the approval covers, and nothing about
   // how the owner approved it, so the secret never reaches the agent.
-  const message = approvedMessage(request, duration);
-  // The agent's turn runs on the queue, which may be busy with the request that
-  // is being approved right now, so the caller must not wait for the turn.
-  void messageSender(message, request.agentId).catch((error: unknown) => {
-    log.error(`[stavrobot] approvals: approval message for grant ${grant.id} was not delivered: ${error instanceof Error ? error.message : String(error)}`);
-  });
+  deliverDecisionMessage(sender, approvedMessage(request, duration), request.agentId, `approval message for grant ${grant.id}`);
+
+  if (duration !== "once") {
+    // The new grant covers every call of this scope, so the other calls waiting
+    // for that scope are answered by it as well. A once grant covers only the
+    // call it was given for.
+    const covered = pendingRequests.filter(
+      (candidate) =>
+        candidate.plugin === request.plugin &&
+        candidate.tool === request.tool &&
+        candidate.parameter === request.parameter &&
+        candidate.scope === request.scope,
+    );
+    for (const candidate of covered) {
+      pendingRequests.splice(pendingRequests.indexOf(candidate), 1);
+      log.info(`[stavrobot] approvals: request ${candidate.id} closed by ${duration} grant ${grant.id}`);
+      deliverDecisionMessage(sender, approvedMessage(candidate, duration), candidate.agentId, `approval message for grant ${grant.id}`);
+    }
+  }
   return { approved: true, grant };
+}
+
+export async function deny(requestId: string): Promise<DenyResult> {
+  pruneExpiredRequests();
+  const index = pendingRequests.findIndex((request) => request.id === requestId);
+  if (index === -1) {
+    log.info("[stavrobot] approvals: deny called for a request id that matches no pending request");
+    return { denied: false, reason: "not_pending" };
+  }
+  return denyPending(index);
+}
+
+export async function denyWithSecret(secret: string): Promise<DenyResult> {
+  pruneExpiredRequests();
+  // Every pending request is compared, for the same reason as approveWithSecret.
+  const index = pendingRequests.findIndex((request) => secretMatches(request, secret));
+  if (index === -1) {
+    log.info("[stavrobot] approvals: deny called with a secret that matches no pending request");
+    return { denied: false, reason: "not_pending" };
+  }
+  return denyPending(index);
+}
+
+async function denyPending(index: number): Promise<DenyResult> {
+  // Checked before anything changes, so a missing registration cannot drop a
+  // request whose agent would never be told.
+  if (messageSender === undefined) {
+    throw new Error("No approval message sender is registered; call registerApprovalMessageSender at startup.");
+  }
+  const sender = messageSender;
+  const [request] = pendingRequests.splice(index, 1);
+  log.info(`[stavrobot] approvals: request ${request.id} denied`);
+  deliverDecisionMessage(sender, deniedMessage(request), request.agentId, `denial message for request ${request.id}`);
+  return { denied: true };
 }
 
 export function revoke(grantId: string): RevokeResult {
@@ -717,6 +809,7 @@ export function revoke(grantId: string): RevokeResult {
 // under the same name is different code, so it starts with none. A pending
 // request for the name is dropped for the same reason.
 export function deletePluginApprovals(plugin: string): void {
+  pruneExpiredRequests();
   for (let index = pendingRequests.length - 1; index >= 0; index--) {
     if (pendingRequests[index].plugin === plugin) {
       pendingRequests.splice(index, 1);

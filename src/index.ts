@@ -71,7 +71,7 @@ import { getStoredFile, isStoredFileId } from "./stored-files.js";
 import { validatePageHeaders, validatePageMimetype } from "./pages.js";
 import { registerApprovalMessageSender, registerApprovalNotifier } from "./approvals.js";
 import { notifyOwnerOfApprovalRequest } from "./approval-notifier.js";
-import { serveApprovalsPage, handleGetApprovalsRequest, handleApproveRequest, handleApprovalRequestLookup, handleRevokeRequest } from "./approvals-page.js";
+import { serveApprovalsPage, handleGetApprovalsRequest, handleApproveRequest, handleDenyRequest, handleApprovalRequestLookup, handleRevokeRequest } from "./approvals-page.js";
 
 export function isPublicRoute(method: string, pathname: string): boolean {
   if (method === "POST" && pathname === "/email/webhook") {
@@ -1114,6 +1114,8 @@ export function createAppServer(config: Config, pool: Pool): http.Server {
       void handleGetApprovalsRequest(response, pool);
     } else if (request.method === "POST" && pathname === "/api/approvals/approve") {
       void handleApproveRequest(request, response);
+    } else if (request.method === "POST" && pathname === "/api/approvals/deny") {
+      void handleDenyRequest(request, response);
     } else if (request.method === "POST" && pathname === "/api/approvals/request") {
       void handleApprovalRequestLookup(request, response, pool);
     } else if (request.method === "POST" && pathname === "/api/approvals/revoke") {

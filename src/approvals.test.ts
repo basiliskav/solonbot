@@ -5,6 +5,7 @@ import os from "os";
 import path from "path";
 import type { Pool } from "pg";
 import { Readable } from "stream";
+import type { NotifiedApprovalRequest } from "./approvals.js";
 
 // Each test gets its own approvals module (so no grant or pending request leaks
 // from one test to the next) pointed at its own grants file. run_plugin_tool is
@@ -138,9 +139,10 @@ describe("run_plugin_tool approval check", () => {
     expect(calls.map((call) => call.url)).toEqual(["http://plugin-runner:3003/bundles/myplugin"]);
     expect(textOf(result)).toBe(
       [
-    "Not run yet. This call needs the owner's approval, and the owner has been asked on Telegram.",
+        "Not run yet. This call needs the owner's approval, and the owner has been asked on Telegram.",
         "This is a wait, not a refusal.",
-        `- Do not call this tool again for command "ls" until you get the approval message.`,
+        "- Do not call this tool again with these parameters until you get the owner's answer.",
+        "- The owner may approve or decline this call.",
         "- Do not try to do this task in another way.",
         "- End your turn now. Tell the person who asked that you are waiting for the owner's approval.",
         "When the owner approves, you will get a message. Then make the same call again with the same parameters.",
@@ -212,8 +214,13 @@ describe("run_plugin_tool approval check", () => {
     expect(calls.map((call) => call.url)).toEqual(["http://plugin-runner:3003/bundles/myplugin"]);
     expect(first).toContain('Call 1:\nNot run yet. This call needs the owner\'s approval');
     expect(first).toContain('Call 2:\nNot run yet. This call needs the owner\'s approval');
-    expect(first).toContain('Call 3:\nNot run yet. A different call for command "ls" is already waiting for the owner\'s approval. This call was not shown to the owner.');    const pending = approvals.listPendingApprovalRequests();
-    expect(pending.map((request) => request.scope)).toEqual(["ls", "pwd"]);
+    expect(first).toContain('Call 3:\nNot run yet. This call needs the owner\'s approval');
+    const pending = approvals.listPendingApprovalRequests();
+    expect(pending.map((request) => request.parameters)).toEqual([
+      { command: "ls" },
+      { command: "pwd" },
+      { command: "ls", recursive: true },
+    ]);
 
     expect(await approvals.approve(pending[1].id, "hour")).toMatchObject({ approved: true });
     calls = mockFetch({ status: 200, body: JSON.stringify(SCOPED_TOOL) }, ...runResponses);
@@ -258,22 +265,28 @@ describe("grants", () => {
     expect(approved).toMatchObject({ approved: true, grant: { scope: "ls", duration: "once", expiresAt: Date.parse("2026-12-07T12:10:00Z"), parameters: { command: "ls", note: "first" } } });
 
     expect(await scopedCheck(approvals, { note: "first", command: "ls" })).toEqual({ outcome: "run" });
-    // The grant is spent, so the approved call is asked for again and any other
-    // call for the same scope is told to wait behind it.
+    // The grant is spent, so the same call is asked for again, and a call with
+    // other parameters gets its own request.
     expect(await scopedCheck(approvals, { command: "ls", note: "first" })).toMatchObject({ outcome: "wait" });
-    expect(await scopedCheck(approvals, { command: "ls", note: "other" })).toMatchObject({ outcome: "other_call" });
-    expect(await scopedCheck(approvals, { command: "ls" })).toMatchObject({ outcome: "other_call" });
+    expect(await scopedCheck(approvals, { command: "ls", note: "other" })).toMatchObject({ outcome: "wait" });
+    expect(await scopedCheck(approvals, { command: "ls" })).toMatchObject({ outcome: "wait" });
 
-    expect(approvals.listPendingApprovalRequests().map((request) => request.parameters)).toEqual([{ command: "ls", note: "first" }]);
+    expect(approvals.listPendingApprovalRequests().map((request) => request.parameters)).toEqual([
+      { command: "ls", note: "first" },
+      { command: "ls", note: "other" },
+      { command: "ls" },
+    ]);
     // The next grant is still valid one second before its own expiry, and not
     // one second after.
     await scopedCheck(approvals, { command: "pwd", note: "second" });
-    expect(await approvals.approve(approvals.listPendingApprovalRequests()[1].id, "once")).toMatchObject({ approved: true });
+    const secondRequest = approvals.listPendingApprovalRequests().find((request) => request.scope === "pwd");
+    expect(await approvals.approve(secondRequest!.id, "once")).toMatchObject({ approved: true });
     vi.setSystemTime(new Date("2026-12-07T12:09:59Z"));
     expect(await scopedCheck(approvals, { command: "pwd", note: "second" })).toEqual({ outcome: "run" });
 
     await scopedCheck(approvals, { command: "pwd", note: "third" });
-    expect(await approvals.approve(approvals.listPendingApprovalRequests()[1].id, "once")).toMatchObject({ approved: true });
+    const thirdRequest = approvals.listPendingApprovalRequests().find((request) => request.scope === "pwd");
+    expect(await approvals.approve(thirdRequest!.id, "once")).toMatchObject({ approved: true });
     vi.setSystemTime(new Date("2026-12-07T12:20:01Z"));
     expect(await scopedCheck(approvals, { command: "pwd", note: "third" })).toMatchObject({ outcome: "wait" });
   });
@@ -297,14 +310,13 @@ describe("grants", () => {
     await scopedCheck(approvals, JSON.parse('{"command":"ls","nested":{"b":2,"__proto__":{"x":1}},"note":"first"}'));
     expect(await approvals.approve(approvals.listPendingApprovalRequests()[0].id, "once")).toMatchObject({ approved: true });
 
-    // The first call that does not match asks the owner again, and each later one
-    // is told that another call is already waiting. The rows that must not run
-    // come first: a grant that wrongly matched one of them would be spent there,
-    // and the approved call would then not run.
+    // A call that does not match asks the owner again with its own request. The
+    // rows that must not run come first: a grant that wrongly matched one of
+    // them would be spent there, and the approved call would then not run.
     const cases: Array<{ description: string; parameters: unknown; outcome: string }> = [
       { description: 'a call with "__proto__" added', parameters: JSON.parse('{"command":"ls","nested":{"b":2,"__proto__":{"x":1}},"note":"first","__proto__":{"y":1}}'), outcome: "wait" },
-      { description: 'a call with "__proto__" removed', parameters: JSON.parse('{"command":"ls","nested":{"b":2},"note":"first"}'), outcome: "other_call" },
-      { description: 'a call with "__proto__" changed', parameters: JSON.parse('{"command":"ls","nested":{"b":2,"__proto__":{"x":2}},"note":"first"}'), outcome: "other_call" },
+      { description: 'a call with "__proto__" removed', parameters: JSON.parse('{"command":"ls","nested":{"b":2},"note":"first"}'), outcome: "wait" },
+      { description: 'a call with "__proto__" changed', parameters: JSON.parse('{"command":"ls","nested":{"b":2,"__proto__":{"x":2}},"note":"first"}'), outcome: "wait" },
       { description: "the approved call in another key order", parameters: JSON.parse('{"note":"first","nested":{"__proto__":{"x":1},"b":2},"command":"ls"}'), outcome: "run" },
     ];
     for (const { description, parameters, outcome } of cases) {
@@ -332,15 +344,16 @@ describe("grants", () => {
     const { approvals } = await loadFresh();
     expect(fs.existsSync(approvalsPath)).toBe(false);
 
-    // A whole-tool approval has no scope, so every call of the tool shares one request.
+    // A whole-tool approval has no scope, so a request has no parameter or
+    // scope, while each call keeps its own parameters.
     const wholeTool = (parameters: unknown): ReturnType<typeof approvals.checkApproval> =>
       approvals.checkApproval({ origin: { kind: "agent" }, agentId: 7, plugin: "myplugin", tool: "shell", approval: {}, declaredParameters: ["command"], parameters });
     expect(await wholeTool({ command: "anything" })).toEqual({
       outcome: "wait",
-      text: expect.stringContaining("- Do not call this tool again until you get the approval message."),
+      text: expect.stringContaining("- Do not call this tool again with these parameters until you get the owner's answer."),
     });
-    expect(await wholeTool({ command: "something else" })).toMatchObject({ outcome: "other_call", text: expect.stringContaining("A different call of this tool is already waiting") });
-    expect(approvals.listPendingApprovalRequests()).toMatchObject([{ parameter: null, scope: null }]);
+    expect(await wholeTool({ command: "something else" })).toMatchObject({ outcome: "wait" });
+    expect(approvals.listPendingApprovalRequests()).toMatchObject([{ parameter: null, scope: null }, { parameter: null, scope: null }]);
 
     fs.writeFileSync(approvalsPath, JSON.stringify({ grants: [
       { id: "a".repeat(32), plugin: "myplugin", tool: "shell", parameter: null, scope: null, duration: "always", expiresAt: null, parameters: null },
@@ -432,12 +445,19 @@ describe("grants", () => {
 });
 
 describe("pending requests", () => {
-  it("keeps one request per plugin, tool and scope", async () => {
+  it("keeps one request per call, shares an identical repeat and creates new ones for other parameters", async () => {
     const { approvals } = await loadFresh();
     let release!: (channel: "whatsapp") => void;
     // Only the notification of the first request is held back; the other
     // requests this test makes are notified at once.
-    const notifier = vi.fn().mockImplementationOnce(() => new Promise<"whatsapp">((resolve) => { release = resolve; })).mockResolvedValue("whatsapp");
+    const notified: NotifiedApprovalRequest[] = [];
+    const notifier = vi.fn().mockImplementation((request: NotifiedApprovalRequest) => {
+      notified.push(request);
+      if (notified.length === 1) {
+        return new Promise<"whatsapp">((resolve) => { release = resolve; });
+      }
+      return Promise.resolve("whatsapp");
+    });
     approvals.registerApprovalNotifier(notifier);
     let firstSettled = false;
     let repeatSettled = false;
@@ -464,19 +484,23 @@ describe("pending requests", () => {
     expect(repeatSettled).toBe(true);
     expect(await repeat).toEqual(await first);
     expect(notifier).toHaveBeenCalledTimes(1);
-    expect(await scopedCheck(approvals, { command: "ls", note: "y" })).toEqual({
-      outcome: "other_call",
-      text: [
-        `Not run yet. A different call for command "ls" is already waiting for the owner's approval. This call was not shown to the owner.`,
-        "This is a wait, not a refusal.",
-        `- Do not call this tool again for command "ls" until you get the approval message.`,
-        "- Do not try to do this task in another way.",
-        "- End your turn now. Tell the person who asked that you are waiting for the owner's approval.",
-        "When the owner approves, you will get a message. Then make this call again with the same parameters.",
-      ].join("\n"),
+
+    expect(await scopedCheck(approvals, { command: "ls", note: "y" })).toMatchObject({
+      outcome: "wait",
+      text: expect.stringContaining("the owner has been asked on WhatsApp"),
     });
+    expect(notifier).toHaveBeenCalledTimes(2);
+    expect(notified[1].id).not.toBe(notified[0].id);
+    expect(notified[1].secret).not.toBe(notified[0].secret);
+
     expect(await scopedCheck(approvals, { command: "pwd" })).toMatchObject({ outcome: "wait" });
-    expect(approvals.listPendingApprovalRequests().map((request) => request.scope)).toEqual(["ls", "pwd"]);
+    expect(notifier).toHaveBeenCalledTimes(3);
+    expect(approvals.listPendingApprovalRequests().map((request) => request.scope)).toEqual(["ls", "ls", "pwd"]);
+    expect(approvals.listPendingApprovalRequests().map((request) => request.parameters)).toEqual([
+      { command: "ls", note: "x" },
+      { command: "ls", note: "y" },
+      { command: "pwd" },
+    ]);
   });
 
   it("does not let a request block a scope that the tool reached under another approval parameter", async () => {
@@ -521,6 +545,10 @@ describe("pending requests", () => {
     const decision = await scopedCheck(approvals, { command: "ls" });
     expect(decision).toMatchObject({ outcome, text: expect.stringContaining(outcome === "error" ? "the owner could not be asked: Telegram is down" : "Not run yet. This call needs the owner's approval.\n") });
     expect(JSON.stringify(decision)).not.toContain("has been asked");
+    if (decision.outcome === "wait") {
+      expect(decision.text).toContain("The owner has already answered, or will, and you will get a message with the answer. Do not call again before then.");
+      expect(decision.text).not.toContain("When the owner approves");
+    }
     expect(approvals.listPendingApprovalRequests().map((request) => request.scope)).toEqual(["pwd"]);
     expect(approvals.listApprovalGrants().map((grant) => grant.scope)).toEqual(approvedWhileSending ? ["ls"] : []);
   });
@@ -597,6 +625,110 @@ describe("pending requests", () => {
 
     expect(await scopedCheck(unregistered, { command: "ls" })).toMatchObject({ outcome: "error", text: expect.stringContaining("the owner could not be asked: no approval notifier is registered") });
     expect(unregistered.listPendingApprovalRequests()).toEqual([]);
+  });
+
+  it("refuses calls once 10 requests of a tool are waiting for the owner, across scopes and agents", async () => {
+    const { approvals } = await loadFresh();
+    const notifier = vi.fn().mockResolvedValue("telegram");
+    approvals.registerApprovalNotifier(notifier);
+    for (let index = 0; index < 10; index++) {
+      expect(await scopedCheck(approvals, { command: "ls", note: `call-${index}` })).toMatchObject({ outcome: "wait" });
+    }
+    expect(approvals.listPendingApprovalRequests()).toHaveLength(10);
+    expect(notifier).toHaveBeenCalledTimes(10);
+
+    expect(await scopedCheck(approvals, { command: "ls", note: "call-0" })).toMatchObject({ outcome: "wait" });
+    expect(notifier).toHaveBeenCalledTimes(10);
+
+    const overCap = await approvals.checkApproval({
+      agentId: 9,
+      origin: { kind: "agent" },
+      plugin: "myplugin",
+      tool: "shell",
+      approval: { parameter: "command" },
+      declaredParameters: ["command", "note"],
+      declaresFileParameter: false,
+      parameters: { command: "pwd", note: "call-10" },
+    });
+    expect(overCap).toEqual({
+      outcome: "error",
+      text:
+        'Error: tool "shell" (plugin "myplugin") was not run: too many calls of this tool are already waiting for the owner\'s approval. ' +
+        "You must wait for the owner to answer them before calling it again.",
+    });
+    expect(approvals.listPendingApprovalRequests()).toHaveLength(10);
+    expect(notifier).toHaveBeenCalledTimes(10);
+
+    expect(await approvals.checkApproval({
+      agentId: 7,
+      origin: { kind: "agent" },
+      plugin: "other",
+      tool: "shell",
+      approval: { parameter: "command" },
+      declaredParameters: ["command"],
+      declaresFileParameter: false,
+      parameters: { command: "ls" },
+    })).toMatchObject({ outcome: "wait" });
+    expect(notifier).toHaveBeenCalledTimes(11);
+
+    const first = approvals.listPendingApprovalRequests()[0];
+    expect(await approvals.deny(first.id)).toEqual({ denied: true });
+    expect(await scopedCheck(approvals, { command: "pwd", note: "call-10" })).toMatchObject({ outcome: "wait" });
+    expect(approvals.listPendingApprovalRequests().filter((request) => request.plugin === "myplugin")).toHaveLength(10);
+  });
+
+  it("lets the same call ask the owner again once its pending request is a day old", async () => {
+    const { approvals } = await loadFresh();
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2027-01-02T12:00:00Z"));
+    const notifier = vi.fn().mockResolvedValue("telegram");
+    approvals.registerApprovalNotifier(notifier);
+    await scopedCheck(approvals, { command: "ls" });
+    const [first] = approvals.listPendingApprovalRequests();
+    vi.setSystemTime(new Date("2027-01-03T11:59:59Z"));
+    expect(await scopedCheck(approvals, { command: "ls" })).toMatchObject({ outcome: "wait" });
+    expect(notifier).toHaveBeenCalledTimes(1);
+    vi.setSystemTime(new Date("2027-01-03T12:00:00Z"));
+    expect(await scopedCheck(approvals, { command: "ls" })).toMatchObject({ outcome: "wait" });
+    expect(notifier).toHaveBeenCalledTimes(2);
+    const [second] = approvals.listPendingApprovalRequests();
+    expect(second.id).not.toBe(first.id);
+  });
+
+  it("drops a pending request one day after it was created on every read and search", async () => {
+    const cases: Array<{
+      description: string;
+      invoke: (
+        approvals: FreshModules["approvals"],
+        request: import("./approvals.js").PendingApprovalRequest,
+        secret: string,
+      ) => Promise<unknown>;
+      expected: unknown;
+    }> = [
+      { description: "the pending list", invoke: async (approvals) => approvals.listPendingApprovalRequests(), expected: [] },
+      { description: "find by secret", invoke: async (approvals, _request, secret) => approvals.findPendingApprovalRequest(secret), expected: null },
+      { description: "approve by id", invoke: async (approvals, request) => approvals.approve(request.id, "always"), expected: { approved: false, reason: "not_pending" } },
+      { description: "approve by secret", invoke: async (approvals, _request, secret) => approvals.approveWithSecret(secret, "always"), expected: { approved: false, reason: "not_pending" } },
+      { description: "deny by id", invoke: async (approvals, request) => approvals.deny(request.id), expected: { denied: false, reason: "not_pending" } },
+      { description: "deny by secret", invoke: async (approvals, _request, secret) => approvals.denyWithSecret(secret), expected: { denied: false, reason: "not_pending" } },
+    ];
+    for (const { description, invoke, expected } of cases) {
+      const { approvals, send } = await loadFresh();
+      vi.useRealTimers();
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date("2027-01-02T12:00:00Z"));
+      let secret = "";
+      approvals.registerApprovalNotifier(async (request): Promise<"telegram"> => {
+        secret = request.secret;
+        return "telegram";
+      });
+      await scopedCheck(approvals, { command: "ls" });
+      const [request] = approvals.listPendingApprovalRequests();
+      vi.setSystemTime(new Date("2027-01-03T12:00:00Z"));
+      expect(await invoke(approvals, request, secret), description).toEqual(expected);
+      expect(send).not.toHaveBeenCalled();
+      expect(fs.existsSync(approvalsPath)).toBe(false);
+    }
   });
 });
 
@@ -716,5 +848,116 @@ describe("approve", () => {
       `Make the call again now with exactly these parameters:\n${JSON.stringify({ command: "ls", note: "x".repeat(600) }, null, 2)}\n` +
       "Then continue the task that was waiting.",
     );
+  });
+
+  it.each(["hour", "day", "always"] as const)("closes every other pending request the new %s grant covers and tells each agent", async (duration) => {
+    const { approvals, send } = await loadFresh();
+    await scopedCheck(approvals, { command: "ls", note: "first" });
+    await scopedCheck(approvals, { command: "ls", note: "second" });
+    await approvals.checkApproval({
+      agentId: 8,
+      origin: { kind: "script", scriptName: "check" },
+      plugin: "myplugin",
+      tool: "shell",
+      approval: { parameter: "command" },
+      declaredParameters: ["command", "note"],
+      declaresFileParameter: false,
+      parameters: { command: "ls", note: "third" },
+    });
+    await scopedCheck(approvals, { command: "pwd", note: "other" });
+    const pending = approvals.listPendingApprovalRequests();
+    expect(pending).toHaveLength(4);
+
+    expect(await approvals.approve(pending[0].id, duration)).toMatchObject({ approved: true });
+
+    expect(approvals.listPendingApprovalRequests().map((request) => request.parameters)).toEqual([{ command: "pwd", note: "other" }]);
+    expect(send).toHaveBeenCalledTimes(3);
+    expect(send.mock.calls.map((call) => call[1])).toEqual([7, 7, 8]);
+    const messages = send.mock.calls.map((call) => String(call[0]));
+    for (const message of messages) {
+      expect(message).toContain('The owner approved tool "shell" (plugin "myplugin"). This approval covers any call for command "ls"');
+    }
+    expect(messages[0]).toContain('"note": "first"');
+    expect(messages[1]).toContain('"note": "second"');
+    expect(messages[2]).toContain('The call was made by script "check".');
+  });
+
+  it("a once grant closes only its own request", async () => {
+    const { approvals, send } = await loadFresh();
+    await scopedCheck(approvals, { command: "ls", note: "first" });
+    await scopedCheck(approvals, { command: "ls", note: "second" });
+    const pending = approvals.listPendingApprovalRequests();
+    expect(pending).toHaveLength(2);
+
+    expect(await approvals.approve(pending[0].id, "once")).toMatchObject({ approved: true });
+
+    expect(approvals.listPendingApprovalRequests().map((request) => request.parameters)).toEqual([{ command: "ls", note: "second" }]);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(String(send.mock.calls[0][0])).toContain('"note": "first"');
+  });
+});
+
+describe("deny", () => {
+  it("denies a pending request, writes no grant and tells the agent not to call the tool again with those parameters", async () => {
+    const { approvals, send } = await loadFresh();
+    await scopedCheck(approvals, { command: "ls", note: "x" });
+    const [request] = approvals.listPendingApprovalRequests();
+
+    expect(await approvals.deny(request.id)).toEqual({ denied: true });
+
+    expect(approvals.listPendingApprovalRequests()).toEqual([]);
+    expect(approvals.listApprovalGrants()).toEqual([]);
+    expect(fs.existsSync(approvalsPath)).toBe(false);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(send.mock.calls[0][1]).toBe(7);
+    expect(send.mock.calls[0][0]).toBe(
+      'The owner declined tool "shell" (plugin "myplugin") with these parameters:\n' +
+      `${JSON.stringify({ command: "ls", note: "x" }, null, 2)}\n` +
+      "Do not call it again with them and do not try to do the task another way. Tell the person who asked.",
+    );
+  });
+
+  it("denies with the secret like approveWithSecret and answers not_pending for an unknown or wrong secret", async () => {
+    const { approvals, send } = await loadFresh();
+    let secret = "";
+    approvals.registerApprovalNotifier(async (request): Promise<"telegram"> => {
+      secret = request.secret;
+      return "telegram";
+    });
+    await scopedCheck(approvals, { command: "ls" });
+    const [request] = approvals.listPendingApprovalRequests();
+
+    expect(await approvals.deny("0".repeat(32))).toEqual({ denied: false, reason: "not_pending" });
+    expect(await approvals.denyWithSecret("0".repeat(10))).toEqual({ denied: false, reason: "not_pending" });
+    expect(await approvals.denyWithSecret(request.id)).toEqual({ denied: false, reason: "not_pending" });
+    expect(approvals.listPendingApprovalRequests().map((pending) => pending.id)).toEqual([request.id]);
+    expect(send).not.toHaveBeenCalled();
+
+    expect(await approvals.denyWithSecret(secret)).toEqual({ denied: true });
+    expect(approvals.listPendingApprovalRequests()).toEqual([]);
+    expect(approvals.listApprovalGrants()).toEqual([]);
+    expect(fs.existsSync(approvalsPath)).toBe(false);
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it("tells the agent that the call a script made was declined", async () => {
+    const { approvals, send } = await loadFresh();
+    await approvals.checkApproval({
+      agentId: 8,
+      origin: { kind: "script", scriptName: "check" },
+      plugin: "myplugin",
+      tool: "shell",
+      approval: { parameter: "command" },
+      declaredParameters: ["command"],
+      declaresFileParameter: false,
+      parameters: { command: "ls" },
+    });
+    const [request] = approvals.listPendingApprovalRequests();
+
+    expect(await approvals.deny(request.id)).toEqual({ denied: true });
+
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(send.mock.calls[0][1]).toBe(8);
+    expect(send.mock.calls[0][0]).toBe('The owner declined the call that script "check" made. The script call was not run.');
   });
 });

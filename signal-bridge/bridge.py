@@ -49,14 +49,16 @@ _approval_messages: dict[int, tuple[str, str]] = {}
 # never answered cannot keep its secret in memory forever.
 _APPROVAL_MESSAGES_MAX = 100
 
-# The reactions that approve a request, mapped to the duration they grant. Signal
-# clients may send an emoji with or without the variation selector U+FE0F, so
-# the selector is stripped before the lookup and an exact match is required.
+# The reactions that approve a request, mapped to the duration they grant, and
+# the reaction that denies it. Signal clients may send an emoji with or without
+# the variation selector U+FE0F, so the selector is stripped before the lookup
+# and an exact match is required.
 _APPROVAL_REACTION_DURATIONS: dict[str, str] = {
     "\N{THUMBS UP SIGN}": "once",
     "\N{CLOCK FACE ONE OCLOCK}": "hour",
     "\N{CALENDAR}": "day",
 }
+_DENY_REACTION = "\N{THUMBS DOWN SIGN}"
 _VARIATION_SELECTOR = "\ufe0f"
 
 _APPROVED_REACTION = "\N{WHITE HEAVY CHECK MARK}"
@@ -255,6 +257,13 @@ def approval_duration(reaction_emoji: object) -> str | None:
     return _APPROVAL_REACTION_DURATIONS.get(reaction_emoji.replace(_VARIATION_SELECTOR, ""))
 
 
+def reaction_denies(reaction_emoji: object) -> bool:
+    """Return True when a reaction emoji denies the request."""
+    if not isinstance(reaction_emoji, str):
+        return False
+    return reaction_emoji.replace(_VARIATION_SELECTOR, "") == _DENY_REACTION
+
+
 def send_signal_reaction(
     recipient: str,
     emoji: str,
@@ -298,25 +307,26 @@ def send_signal_reaction(
     return "ok"
 
 
-def approve_from_reaction(
+def answer_from_reaction(
     recipient: str,
     secret: str,
-    duration: str,
+    path: str,
+    body: dict[str, str],
+    description: str,
     account: str,
     target_timestamp: int,
     request_counter: RequestCounter,
 ) -> None:
-    """Approve a request on the app's behalf and show the outcome as a reaction.
+    """Send the decision of a reaction to the app and show the outcome as a reaction.
 
     The entry is dropped once the app has answered whether the request was still
     waiting, because the same reaction must not be answered twice. On any
     other failure the entry stays, so the owner can react again.
     """
-    log(f"Approval reaction accepted for a message sent to {recipient}, approving as {duration}")
+    log(f"Approval reaction accepted for a message sent to {recipient}, {description}")
     connection = http.client.HTTPConnection("app", 3000, timeout=60)
-    body = json.dumps({"secret": secret, "duration": duration})
     try:
-        connection.request("POST", "/api/approvals/approve", body, app_request_headers())
+        connection.request("POST", path, json.dumps(body), app_request_headers())
         response = connection.getresponse()
         response_data = response.read()
         status = response.status
@@ -325,7 +335,7 @@ def approve_from_reaction(
     log(f"Approval reaction: app answered status={status}, body length={len(response_data)}")
 
     if status not in (200, 404):
-        log(f"Warning: approval reaction not answered as approved or gone (status={status}), the owner can react again")
+        log(f"Warning: approval reaction not answered as approved or denied, or no longer waiting (status={status}), the owner can react again")
         return
 
     # The entry may already be gone: the bound on the map can evict it while
@@ -393,12 +403,16 @@ def handle_approval_reaction(
         log("Approval reaction ignored: it removes a reaction")
         return True
     duration = approval_duration(emoji)
-    if duration is None:
-        log("Approval reaction ignored: the emoji approves no duration")
+    denies = duration is None and reaction_denies(emoji)
+    if duration is None and not denies:
+        log("Approval reaction ignored: the emoji approves no duration and denies no request")
         return True
 
     try:
-        approve_from_reaction(recipient, secret, duration, account, target_sent_timestamp, request_counter)
+        if denies:
+            answer_from_reaction(recipient, secret, "/api/approvals/deny", {"secret": secret}, "denying", account, target_sent_timestamp, request_counter)
+        else:
+            answer_from_reaction(recipient, secret, "/api/approvals/approve", {"secret": secret, "duration": duration}, f"approving as {duration}", account, target_sent_timestamp, request_counter)
     except (OSError, RuntimeError, json.JSONDecodeError) as error:
         log(f"Error handling approval reaction: {error}")
     return True

@@ -1399,8 +1399,10 @@ describe("approvals routes", () => {
   // function a test could call directly.
   it.each([
     { label: "approve without a password", method: "POST", pathname: "/api/approvals/approve", password: false, contentType: "application/json", status: 401 },
+    { label: "deny without a password", method: "POST", pathname: "/api/approvals/deny", password: false, contentType: "application/json", status: 401 },
     { label: "revoke without a password", method: "POST", pathname: "/api/approvals/revoke", password: false, contentType: "application/json", status: 401 },
     { label: "approve with a form content type", method: "POST", pathname: "/api/approvals/approve", password: true, contentType: "application/x-www-form-urlencoded", status: 415 },
+    { label: "deny with a form content type", method: "POST", pathname: "/api/approvals/deny", password: true, contentType: "application/x-www-form-urlencoded", status: 415 },
     { label: "revoke with a form content type", method: "POST", pathname: "/api/approvals/revoke", password: true, contentType: "application/x-www-form-urlencoded", status: 415 },
     { label: "approve with no content type", method: "POST", pathname: "/api/approvals/approve", password: true, contentType: "", status: 415 },
     { label: "ask for a request without a password", method: "POST", pathname: "/api/approvals/request", password: false, contentType: "application/json", status: 401 },
