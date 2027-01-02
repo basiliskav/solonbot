@@ -160,6 +160,7 @@ describe("approval request message", () => {
       'This time covers only the call shown. 1 hour, 1 day and Always cover any call for command "ls".',
       "",
       `Approve: ${LINK}`,
+      "To deny it, open the link above and choose Deny.",
     ].join("\n");
   }
   const ESCAPED_LINES = [
@@ -180,6 +181,9 @@ describe("approval request message", () => {
       [
         { text: "1 day", callback_data: `${"a".repeat(32)}:day` },
         { text: "Always", callback_data: `${"a".repeat(32)}:always` },
+      ],
+      [
+        { text: "Deny", callback_data: `${"a".repeat(32)}:deny` },
       ],
     ],
   };
@@ -205,7 +209,7 @@ describe("approval request message", () => {
     expect(JSON.stringify(KEYBOARD)).not.toContain(SECRET);
   });
 
-  const TOO_LONG_LINE = "This call is too long to show in full here. Open the link below to see the whole call and to approve it.";
+  const TOO_LONG_LINE = "This call is too long to show in full here. Open the link below to see the whole call and to approve or deny it.";
   const LONG_VALUE_LINE = (name: string): string => `${name}: "${"v".repeat(1499)} [cut, 1602 characters in total]`;
 
   it.each([
@@ -233,6 +237,7 @@ describe("approval request message", () => {
       'This time covers only the call shown. 1 hour, 1 day and Always cover any call for command "ls".',
       "",
       `Approve: ${LINK}`,
+      "To deny it, open the link above and choose Deny.",
     ]);
 
     if (!linesDropped) {
@@ -261,7 +266,7 @@ describe("approval request message", () => {
         url: "https://api.telegram.org/botTOKEN/sendMessage",
         body: {
           chat_id: "owner:telegram",
-          text: `Approval needed. This call is too long to show here. Open the link to see the whole call and to approve it: ${LINK}`,
+          text: `Approval needed. This call is too long to show here. Open the link to see the whole call and to approve or deny it: ${LINK}`,
         },
       },
     ]);
@@ -278,7 +283,7 @@ describe("approval request message", () => {
     expect(text).not.toContain("not shown here");
   });
 
-  const SIGNAL_LEGEND = "React to this message: 👍 This time, 🕐 1 hour, 📅 1 day. Use the link for Always.";
+  const SIGNAL_LEGEND = "React to this message: 👍 This time, 🕐 1 hour, 📅 1 day, 👎 Deny. Use the link for Always.";
   const SIGNAL_NO_REACTION_LINE = "Reactions do not work on this message. Use the link.";
 
   it("is sent on Signal with the flag that keeps the bridge from parsing it as Markdown, and with the reaction legend and the secret when the whole call is shown", async () => {

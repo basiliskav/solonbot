@@ -381,10 +381,16 @@ describe("isPublicRoute — page mutations", () => {
     expect(isPublicRoute("POST", "/bot/message/extra")).toBe(false);
   });
 
-  it("treats only POST /api/scripts/tool-call as the public script tool route", () => {
+  it("treats only the POST script endpoints as public script routes", () => {
     expect(isPublicRoute("POST", "/api/scripts/tool-call")).toBe(true);
+    expect(isPublicRoute("POST", "/api/scripts/sql")).toBe(true);
+    expect(isPublicRoute("POST", "/api/scripts/llm")).toBe(true);
     expect(isPublicRoute("GET", "/api/scripts/tool-call")).toBe(false);
+    expect(isPublicRoute("GET", "/api/scripts/sql")).toBe(false);
+    expect(isPublicRoute("GET", "/api/scripts/llm")).toBe(false);
     expect(isPublicRoute("POST", "/api/scripts/tool-call/extra")).toBe(false);
+    expect(isPublicRoute("POST", "/api/scripts/sql/extra")).toBe(false);
+    expect(isPublicRoute("POST", "/api/scripts/llm/extra")).toBe(false);
   });
 });
 
@@ -979,6 +985,34 @@ describe("agents page access", () => {
   });
 });
 
+describe("scripts page access", () => {
+  it("returns 401 without the main password for the page and run route", async () => {
+    const pool = { query: vi.fn() } as unknown as Pool;
+    const server = await startServer({ password: "secret" } as unknown as Config, pool);
+    try {
+      const page = await sendRawRequest(server, "GET /settings/scripts HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+      expect(page.startsWith("HTTP/1.1 401 ")).toBe(true);
+      const run = await sendRawRequest(server, "POST /api/settings/scripts/run HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+      expect(run.startsWith("HTTP/1.1 401 ")).toBe(true);
+      expect(vi.mocked(pool.query)).not.toHaveBeenCalled();
+    } finally {
+      server.close();
+    }
+  });
+
+  it("refuses a foreign Origin and a non-JSON content type on an authenticated run", async () => {
+    const server = await startServer({ password: "secret" } as unknown as Config, { query: vi.fn() } as unknown as Pool);
+    try {
+      const foreign = await sendRawRequest(server, `POST /api/settings/scripts/run HTTP/1.1\r\nHost: localhost\r\nOrigin: https://evil.example\r\n${basicHeader("user", "secret")}Content-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}`);
+      expect(foreign.startsWith("HTTP/1.1 403 ")).toBe(true);
+      const nonJson = await sendRawRequest(server, `POST /api/settings/scripts/run HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost\r\n${basicHeader("user", "secret")}Content-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}`);
+      expect(nonJson.startsWith("HTTP/1.1 415 ")).toBe(true);
+    } finally {
+      server.close();
+    }
+  });
+});
+
 describe("page access rules", () => {
   it("restricts a protected page to its own token and gives it a page-specific realm", async () => {
     const server = await startServer({ password: "secret" } as unknown as Config, makePageServerPool(pageAccessFixtures));
@@ -1365,8 +1399,10 @@ describe("approvals routes", () => {
   // function a test could call directly.
   it.each([
     { label: "approve without a password", method: "POST", pathname: "/api/approvals/approve", password: false, contentType: "application/json", status: 401 },
+    { label: "deny without a password", method: "POST", pathname: "/api/approvals/deny", password: false, contentType: "application/json", status: 401 },
     { label: "revoke without a password", method: "POST", pathname: "/api/approvals/revoke", password: false, contentType: "application/json", status: 401 },
     { label: "approve with a form content type", method: "POST", pathname: "/api/approvals/approve", password: true, contentType: "application/x-www-form-urlencoded", status: 415 },
+    { label: "deny with a form content type", method: "POST", pathname: "/api/approvals/deny", password: true, contentType: "application/x-www-form-urlencoded", status: 415 },
     { label: "revoke with a form content type", method: "POST", pathname: "/api/approvals/revoke", password: true, contentType: "application/x-www-form-urlencoded", status: 415 },
     { label: "approve with no content type", method: "POST", pathname: "/api/approvals/approve", password: true, contentType: "", status: 415 },
     { label: "ask for a request without a password", method: "POST", pathname: "/api/approvals/request", password: false, contentType: "application/json", status: 401 },

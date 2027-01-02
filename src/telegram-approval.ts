@@ -1,4 +1,4 @@
-import { approve, isApprovalDuration, type ApprovalDuration, type ApproveResult } from "./approvals.js";
+import { approve, deny, isApprovalDuration, type ApprovalDuration, type ApproveResult, type DenyResult } from "./approvals.js";
 import { isOwnerIdentity } from "./database.js";
 import { log } from "./log.js";
 import {
@@ -17,24 +17,27 @@ const LABELS: Readonly<Record<ApprovalDuration, string>> = {
   always: "Always",
 };
 
-// Two rows, so the four buttons stay readable on a narrow phone screen.
+// Two rows, so the four buttons stay readable on a narrow phone screen. Deny sits
+// in its own row below them, apart from the buttons that give the approval.
 const KEYBOARD_ROWS: ReadonlyArray<readonly ApprovalDuration[]> = [["once", "hour"], ["day", "always"]];
+const DENY_LABEL = "Deny";
+
+export type TelegramApprovalAction = ApprovalDuration | "deny";
 
 export interface TelegramApprovalCallback {
   requestId: string;
-  duration: ApprovalDuration;
+  action: TelegramApprovalAction;
 }
 
-export function telegramApprovalOutcome(duration: ApprovalDuration): string {
-  return `Approved: ${LABELS[duration]}.`;
+export function telegramApprovalOutcome(action: TelegramApprovalAction): string {
+  return action === "deny" ? "Denied." : `Approved: ${LABELS[action]}.`;
 }
 
 // Telegram shows at most 200 characters of a callback answer.
 const CALLBACK_ANSWER_MAX_LENGTH = 200;
 
 // Slicing by code point keeps a surrogate pair, such as an emoji, whole.
-function approvalFailureText(reason: string): string {
-  const prefix = "Approval failed: ";
+function failureText(prefix: string, reason: string): string {
   const codePoints = [...reason];
   const shown = codePoints.slice(0, CALLBACK_ANSWER_MAX_LENGTH - 1 - prefix.length);
   return `${prefix}${shown.join("")}${shown.length < codePoints.length ? "…" : ""}`;
@@ -44,39 +47,46 @@ function approvalFailureText(reason: string): string {
 // appended when the owner taps a button, so the edited message stays within
 // Telegram's length limit too.
 export function telegramApprovalOutcomeReserve(): number {
-  return Math.max(...KEYBOARD_ROWS.flat().map((duration) => `\n\n${telegramApprovalOutcome(duration)}`.length));
+  return Math.max(...[...KEYBOARD_ROWS.flat(), "deny" as const].map((action) => `\n\n${telegramApprovalOutcome(action)}`.length));
 }
 
 // Telegram accepts up to 64 bytes of callback data, and a request id and a
-// duration need at most 38.
-export function telegramApprovalCallbackData(requestId: string, duration: ApprovalDuration): string {
-  return `${requestId}:${duration}`;
+// duration or "deny" need at most 38.
+export function telegramApprovalCallbackData(requestId: string, action: TelegramApprovalAction): string {
+  return `${requestId}:${action}`;
 }
 
 export function buildTelegramApprovalKeyboard(requestId: string): TelegramInlineKeyboardMarkup {
+  const durationRows = KEYBOARD_ROWS.map((row) =>
+    row.map((duration) => ({ text: LABELS[duration], callback_data: telegramApprovalCallbackData(requestId, duration) })),
+  );
   return {
-    inline_keyboard: KEYBOARD_ROWS.map((row) =>
-      row.map((duration) => ({ text: LABELS[duration], callback_data: telegramApprovalCallbackData(requestId, duration) })),
-    ),
+    inline_keyboard: [...durationRows, [{ text: DENY_LABEL, callback_data: telegramApprovalCallbackData(requestId, "deny") }]],
   };
 }
 
-// Null for anything but the "<request id>:<duration>" form with a duration
-// approve() knows. Telegram does not promise that the message held a button
+const TELEGRAM_APPROVAL_REQUEST_ID = /^[0-9a-f]{32}$/;
+
+// Null for anything but the "<request id>:<duration>" or "<request id>:deny"
+// form with an action the module knows and a request id of the shape approve()
+// and deny() make. Telegram does not promise that the message held a button
 // with the data a callback carries, so the data is never trusted.
 export function parseTelegramApprovalCallbackData(data: unknown): TelegramApprovalCallback | null {
   if (typeof data !== "string") {
     return null;
   }
-  const separator = data.lastIndexOf(":");
-  if (separator === -1) {
+  const parts = data.split(":");
+  if (parts.length !== 2) {
     return null;
   }
-  const duration = data.slice(separator + 1);
-  if (!isApprovalDuration(duration)) {
+  const [requestId, action] = parts;
+  if (requestId === undefined || action === undefined || !TELEGRAM_APPROVAL_REQUEST_ID.test(requestId)) {
     return null;
   }
-  return { requestId: data.slice(0, separator), duration };
+  if (action !== "deny" && !isApprovalDuration(action)) {
+    return null;
+  }
+  return { requestId, action };
 }
 
 interface TelegramCallbackQuery {
@@ -175,21 +185,56 @@ export async function handleTelegramApprovalCallback(callbackQuery: unknown, bot
   const chat = readOwnerPrivateChat(query);
   if (chat === null) {
     log.info(`[stavrobot] Telegram approval callback ${query.id} refused: it was not made by the owner in the owner's private chat`);
-    answer("Only the owner can approve this call.");
+    answer("Only the owner can answer this call.");
     return;
   }
 
   const callback = parseTelegramApprovalCallbackData(query.data);
   if (callback === null) {
-    log.info(`[stavrobot] Telegram approval callback ${query.id} refused: its data is not a request and a duration`);
+    log.info(`[stavrobot] Telegram approval callback ${query.id} refused: its data is not a request and a decision`);
     answer("This button does not work. Use the link to the approvals page.");
     return;
   }
 
   const removeButtons = (): Promise<void> => removeTelegramInlineKeyboard(botToken, chat.chatId, chat.messageId);
+  // The edited message keeps the text Telegram holds for the message, so it
+  // shows the same call the owner saw when tapping.
+  const answerWithOutcome = (outcome: string): void => {
+    answer(
+      outcome,
+      chat.text === undefined
+        ? removeButtons
+        : () => editTelegramPlainTextMessage(botToken, chat.chatId, chat.messageId, `${chat.text}\n\n${outcome}`),
+    );
+  };
+
+  if (callback.action === "deny") {
+    let denyResult: DenyResult;
+    try {
+      denyResult = await deny(callback.requestId);
+    } catch (error) {
+      // The poll loop fetches an update again when its handler throws, so an
+      // error that left this function would have the loop fetch the same
+      // callback forever. The request stays pending and the buttons stay, so
+      // the owner can tap again once the cause is fixed.
+      const reason = error instanceof Error ? error.message : String(error);
+      log.error(`[stavrobot] Telegram denial callback ${query.id}: the request was not denied: ${reason}`);
+      answer(failureText("Denial failed: ", reason));
+      return;
+    }
+    if (!denyResult.denied) {
+      log.info(`[stavrobot] Telegram denial callback ${query.id}: the request is no longer pending`);
+      answer("This request is no longer pending.", removeButtons);
+      return;
+    }
+    log.info(`[stavrobot] Telegram denial callback ${query.id}: request ${callback.requestId} denied`);
+    answerWithOutcome(telegramApprovalOutcome("deny"));
+    return;
+  }
+
   let result: ApproveResult;
   try {
-    result = await approve(callback.requestId, callback.duration);
+    result = await approve(callback.requestId, callback.action);
   } catch (error) {
     // The poll loop fetches an update again when its handler throws, so an
     // error that left this function (a grants file that cannot be parsed or
@@ -197,24 +242,16 @@ export async function handleTelegramApprovalCallback(callbackQuery: unknown, bot
     // handling every later Telegram update. The request stays pending and
     // the buttons stay, so the owner can tap again once the file is repaired.
     const reason = error instanceof Error ? error.message : String(error);
-    log.error(`[stavrobot] Telegram approval callback ${query.id}: request ${callback.requestId} was not approved: ${reason}`);
-    answer(approvalFailureText(reason));
+    log.error(`[stavrobot] Telegram approval callback ${query.id}: the request was not approved: ${reason}`);
+    answer(failureText("Approval failed: ", reason));
     return;
   }
   if (!result.approved) {
-    log.info(`[stavrobot] Telegram approval callback ${query.id}: request ${callback.requestId} is no longer pending`);
+    log.info(`[stavrobot] Telegram approval callback ${query.id}: the request is no longer pending`);
     answer("This request is no longer pending.", removeButtons);
     return;
   }
 
-  log.info(`[stavrobot] Telegram approval callback ${query.id}: request ${callback.requestId} approved for ${LABELS[callback.duration]}`);
-  const outcome = telegramApprovalOutcome(callback.duration);
-  // The edited message keeps the text Telegram holds for the message, so it
-  // shows the same call the owner saw when tapping.
-  answer(
-    outcome,
-    chat.text === undefined
-      ? removeButtons
-      : () => editTelegramPlainTextMessage(botToken, chat.chatId, chat.messageId, `${chat.text}\n\n${outcome}`),
-  );
+  log.info(`[stavrobot] Telegram approval callback ${query.id}: request ${callback.requestId} approved for ${LABELS[callback.action]}`);
+  answerWithOutcome(telegramApprovalOutcome(callback.action));
 }

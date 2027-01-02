@@ -3,6 +3,8 @@ import type { Pool } from "pg";
 import type { Config } from "./config.js";
 import {
   approveWithSecret,
+  deny,
+  denyWithSecret,
   findPendingApprovalRequest,
   isApprovalDuration,
   listApprovalGrants,
@@ -10,6 +12,7 @@ import {
   revoke,
   type ApprovalDuration,
   type ApprovalGrant,
+  type DenyResult,
   type PendingApprovalRequest,
 } from "./approvals.js";
 import { loadAgent } from "./database.js";
@@ -21,7 +24,7 @@ import { describeApprovalParameters, type ApprovalParameter } from "./approval-n
 const APPROVALS_PAGE_CONTENT = `<div class="sb-page-h">
     <div>
       <h1 class="sb-h1">Approvals</h1>
-      <p>Some plugin tools wait for your approval before they run. Approve a waiting call from the link in the approval message, or take back an approval you have given here.</p>
+      <p>Some plugin tools wait for your approval before they run. Approve or deny a waiting call from the link in the approval message, or take back an approval you have given here.</p>
     </div>
     <span class="sb-feedback" id="approvals-feedback" role="status" hidden></span>
   </div>
@@ -29,14 +32,14 @@ const APPROVALS_PAGE_CONTENT = `<div class="sb-page-h">
   <div class="sb-stack" id="approvals-root">
     <section class="sb-card" style="overflow:hidden" id="linked-request" hidden>
       <div class="sb-card-h">
-        <div><h2 class="sb-h2">Approve this call</h2><div class="sb-small sb-muted">The link in the approval message opened this call. Check it, then pick how long the approval lasts.</div></div>
+        <div><h2 class="sb-h2">Approve this call</h2><div class="sb-small sb-muted">The link in the approval message opened this call. Check it, then pick how long the approval lasts, or deny it.</div></div>
       </div>
       <div id="linked-body"></div>
     </section>
 
     <section class="sb-card" style="overflow:hidden">
       <div class="sb-card-h">
-        <div><h2 class="sb-h2">Waiting for your approval</h2><div class="sb-small sb-muted">These calls are not run until you approve them from the link in the approval message.</div></div>
+        <div><h2 class="sb-h2">Waiting for your approval</h2><div class="sb-small sb-muted">These calls are not run until you approve them from the link in the approval message. You can deny them here.</div></div>
         <span class="sb-badge sb-badge-solid" id="pending-count">0</span>
       </div>
       <div id="pending-list"></div>
@@ -209,10 +212,15 @@ const APPROVALS_PAGE_SCRIPT = `<script>
       for (var i = 0; i < DURATIONS.length; i++) {
         choices.appendChild(button(DURATION_LABEL[DURATIONS[i]], "sb-btn sb-btn-sm " + (i === 0 ? "sb-btn-primary" : "sb-btn-secondary"), makeApprove(secret, DURATIONS[i])));
       }
+      choices.appendChild(button("Deny", "sb-btn sb-btn-danger sb-btn-sm", makeDeny({ secret: secret })));
       actions.appendChild(choices);
       actions.appendChild(element("div", "sb-small sb-muted", coverage(request)));
     } else {
-      actions.appendChild(element("div", "sb-small sb-muted", "Open the link in the approval message to approve."));
+      var noLink = element("div");
+      noLink.style.cssText = "display:flex;flex-wrap:wrap;align-items:center;gap:8px";
+      noLink.appendChild(element("div", "sb-small sb-muted", "Open the link in the approval message to approve."));
+      noLink.appendChild(button("Deny", "sb-btn sb-btn-danger sb-btn-sm", makeDeny({ id: request.id })));
+      actions.appendChild(noLink);
     }
     actions.appendChild(element("div", "sb-small sb-muted", "The same call as the notification shows it, with every line break and invisible character written out:"));
     actions.appendChild(escapedBlock(request));
@@ -300,7 +308,7 @@ const APPROVALS_PAGE_SCRIPT = `<script>
     if (state.linked === "found") {
       linkedBody.replaceChildren(pendingBlock(state.linkedRequest, true));
     } else if (state.linked === "gone") {
-      linkedBody.replaceChildren(stateBlock("This request is no longer waiting.", "It was approved, or it was dropped because you could not be asked. The agent asks again if it still needs the call."));
+      linkedBody.replaceChildren(stateBlock("This request is no longer waiting.", "It was approved, denied or dropped, or it expired."));
     } else if (state.linked === "error") {
       linkedBody.replaceChildren(stateBlock("Could not load the request", "The server did not answer.", true));
     } else {
@@ -362,6 +370,11 @@ const APPROVALS_PAGE_SCRIPT = `<script>
   function makeApprove(secretOfRequest, duration) {
     return function () {
       act("/api/approvals/approve", { secret: secretOfRequest, duration: duration }, "Approved.", "Could not approve.");
+    };
+  }
+  function makeDeny(payload) {
+    return function () {
+      act("/api/approvals/deny", payload, "Denied.", "Could not deny.");
     };
   }
   function makeRevoke(id) {
@@ -619,6 +632,55 @@ export async function handleApproveRequest(request: http.IncomingMessage, respon
     response.end(JSON.stringify({ approved: true }));
   } catch (error) {
     log.error("[stavrobot] Error handling approve request:", error);
+    const errorMessage = error instanceof Error ? error.message : String(error);
+    respondError(response, 500, errorMessage);
+  }
+}
+
+// The web path to a denial. A denial only removes access, so the approvals page
+// may name the request by its id from the list, which a page the agent published
+// can read, or by the secret of the notification link. The secret is never logged
+// and never put in an error text.
+export async function handleDenyRequest(request: http.IncomingMessage, response: http.ServerResponse): Promise<void> {
+  try {
+    if (rejectNonJson(request, response)) {
+      return;
+    }
+    const body = await readJsonObject(request, response);
+    if (body === null) {
+      return;
+    }
+    const hasId = body["id"] !== undefined;
+    const hasSecret = body["secret"] !== undefined;
+    if (hasId === hasSecret) {
+      respondError(response, 400, "Provide exactly one of 'id' or 'secret'");
+      return;
+    }
+    let result: DenyResult;
+    if (hasId) {
+      const id = readId(body);
+      if (id === null) {
+        respondError(response, 400, "'id' must be a string");
+        return;
+      }
+      result = await deny(id);
+    } else {
+      const secret = readSecret(body);
+      if (secret === null) {
+        respondError(response, 400, "'secret' must be a string");
+        return;
+      }
+      log.info("[stavrobot] approvals: deny request with a secret");
+      result = await denyWithSecret(secret);
+    }
+    if (!result.denied) {
+      respondError(response, 404, "This request is no longer waiting.");
+      return;
+    }
+    response.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+    response.end(JSON.stringify({ denied: true }));
+  } catch (error) {
+    log.error("[stavrobot] Error handling deny request:", error);
     const errorMessage = error instanceof Error ? error.message : String(error);
     respondError(response, 500, errorMessage);
   }

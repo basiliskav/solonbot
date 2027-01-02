@@ -110,13 +110,14 @@ function cutMarker(hidden: number, total: number): string {
   return `[${hidden} of ${total} parameter lines are not shown here, so the message fits the length limit of the channel. The approvals page shows the call in full.]`;
 }
 
-const TOO_LONG_LINE = "This call is too long to show in full here. Open the link below to see the whole call and to approve it.";
+const TOO_LONG_LINE = "This call is too long to show in full here. Open the link below to see the whole call and to approve or deny it.";
 
-// Signal has no buttons, so on Signal the owner approves by reacting to the
-// notification. The three emojis are the ones the Signal bridge accepts, each
-// mapped to the duration with the same name. Always is not among them: it is
-// approved through the link.
-const SIGNAL_REACTION_LEGEND = "React to this message: 👍 This time, 🕐 1 hour, 📅 1 day. Use the link for Always.";
+// Signal has no buttons, so on Signal the owner approves or denies by reacting
+// to the notification. The four emojis are the ones the Signal bridge accepts,
+// the first three mapped to the duration with the same name and the last to a
+// denial. Always is not among them: it is approved through the link, where the
+// owner can also deny instead of reacting.
+const SIGNAL_REACTION_LEGEND = "React to this message: 👍 This time, 🕐 1 hour, 📅 1 day, 👎 Deny. Use the link for Always.";
 
 // Without this line the owner may react anyway, see nothing happen, and not
 // know that the request is still waiting.
@@ -163,7 +164,7 @@ export function buildApprovalRequestMessage(
     `Agent: ${escapeApprovalValue(agentName)}`,
     `Plugin: ${escapeApprovalValue(request.plugin)}, tool: ${escapeApprovalValue(request.tool)}`,
   ];
-  const tail = ["", coverageLine(request), "", `Approve: ${approvalsUrl}`];
+  const tail = ["", coverageLine(request), "", `Approve: ${approvalsUrl}`, "To deny it, open the link above and choose Deny."];
   const parameterLinesOfCall = parameterLines(request.parameters);
   const lines = parameterLinesOfCall.map((line) => line.text);
   // One newline separates the parameter block from the lines before and after
@@ -201,7 +202,7 @@ function linkOf(request: NotifiedApprovalRequest, publicHostname: string): strin
 }
 
 function linkOnlyNotice(approvalsUrl: string): string {
-  return `Approval needed. This call is too long to show here. Open the link to see the whole call and to approve it: ${approvalsUrl}`;
+  return `Approval needed. This call is too long to show here. Open the link to see the whole call and to approve or deny it: ${approvalsUrl}`;
 }
 
 // Returns the channel the request was sent on, so that the approval check can
