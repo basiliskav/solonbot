@@ -1,8 +1,7 @@
 import fs from "node:fs/promises";
 import { isDeepStrictEqual } from "node:util";
 import pg from "pg";
-import { Type, type Model, type Api, type TextContent, type ImageContent, type AssistantMessage, type ToolCall } from "@earendil-works/pi-ai";
-import { getBuiltinModel } from "@earendil-works/pi-ai/providers/all";
+import { Type, type TextContent, type ImageContent, type AssistantMessage, type ToolCall } from "@earendil-works/pi-ai";
 import { streamSimple } from "@earendil-works/pi-ai/compat";
 import { Agent, type AgentTool, type AgentToolResult, type AgentMessage, type StreamFn, type ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { Config } from "../config.js";
@@ -32,6 +31,7 @@ import {
 } from "../scripts.js";
 import { encodeToToon } from "../toon.js";
 import { log } from "../log.js";
+import { resolveConfiguredModel } from "../llm.js";
 import { AbortError, TurnProgressPersistedError } from "../errors.js";
 import { toolError, toolSuccess } from "../tool-result.js";
 import { createSendSignalMessageTool, createSendTelegramMessageTool, createSendWhatsappMessageTool, createSendEmailTool, createSendBotMessageTool } from "../send-tools.js";
@@ -318,8 +318,9 @@ Constraints:
 - fire_at: an ISO 8601 datetime for one-shot entries (e.g. '2026-03-01T09:00:00Z'). The entry is removed after it fires.
 - schedule and fire_at are mutually exclusive.
 - agent_id is only available to the main agent. Subagents always create and manage entries for themselves.
-- script is only available to the main agent. Subagents cannot set a script on their cron entries; the main agent can create a script entry owned by a subagent with agent_id.
+- script is only available to the main agent. Subagents cannot set a script on their cron entries, even for scripts granted to them with manage_scripts.<name>; the main agent can create a script entry owned by a subagent with agent_id.
 - A script entry runs the named script without waking the agent. The script's stdout is delivered as the message to the agent, and empty stdout is silent. timeout_seconds defaults to 30 and must be between 1 and 300.
+- A script entry owned by a subagent runs with that subagent's identity. Its SQL calls are allowed only while the subagent has a manage_scripts.<name> grant for that exact script; otherwise they get HTTP 403.
 - For a recurring script that calls an approval-gated plugin tool, the owner should approve with a duration longer than "once".`;
 
 async function validateCronScript(scriptName: string): Promise<string | null> {
@@ -586,39 +587,7 @@ export function buildAgentTools(config: Config, pool: pg.Pool): AgentTool[] {
 }
 
 export async function createAgent(config: Config, pool: pg.Pool): Promise<Agent> {
-  const DEFAULT_CONTEXT_WINDOW = 200000;
-  const DEFAULT_MAX_TOKENS = 8192;
-  const knownModel = config.baseUrl === undefined
-    ? getBuiltinModel(config.provider as any, config.model as any)
-    : undefined;
-  const model: Model<Api> = config.baseUrl !== undefined
-    ? {
-        id: config.model,
-        name: config.model,
-        api: config.api as Api,
-        provider: config.provider,
-        baseUrl: config.baseUrl,
-        reasoning: config.reasoning ?? false,
-        input: ["text", "image"],
-        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-        contextWindow: config.contextWindow!,
-        maxTokens: config.maxTokens!,
-      }
-    : knownModel ?? {
-        id: config.model,
-        name: config.model,
-        api: "anthropic-messages" as Api,
-        provider: config.provider,
-        baseUrl: "https://api.anthropic.com",
-        reasoning: false,
-        input: ["text", "image"],
-        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-        contextWindow: DEFAULT_CONTEXT_WINDOW,
-        maxTokens: DEFAULT_MAX_TOKENS,
-      };
-  if (knownModel === undefined && config.baseUrl === undefined) {
-    log.warn(`[stavrobot] Model "${config.model}" not found in provider "${config.provider}" model registry, using fallback (contextWindow=${DEFAULT_CONTEXT_WINDOW}, maxTokens=${DEFAULT_MAX_TOKENS}).`);
-  }
+  const model = resolveConfiguredModel(config);
   const effectiveBasePrompt = (config.customPrompt !== undefined
     ? `${config.baseSystemPrompt}\n\n${config.customPrompt}`
     : config.baseSystemPrompt) + buildPromptSuffix(config.publicHostname);
@@ -1111,7 +1080,7 @@ async function runHandlePrompt(
     if (!isMainAgent) {
       const allowedTools = subagentRow?.allowedTools ?? [];
       const allowedPlugins = subagentRow?.allowedPlugins ?? [];
-      agent.state.tools = filterToolsForSubagent(fullTools, allowedTools, allowedPlugins);
+      agent.state.tools = filterToolsForSubagent(fullTools, allowedTools, allowedPlugins, { pool, agentId });
       toolsWereSwapped = true;
     }
 

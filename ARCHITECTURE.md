@@ -316,6 +316,12 @@ a subagent passing it gets an error. The main agent can create or update a scrip
 owned by a subagent with `agent_id`, and the run uses the entry's owning agent id. Only
 the main agent sees all entries and can create or reassign an entry for any agent.
 
+`manage_scripts.<name>` entries in `allowed_tools` grant a subagent access to one named
+script (the name must match `[a-z0-9-]{1,25}`). Bare `manage_scripts` and wildcard
+entries are rejected by `manage_agents` and ignored at runtime. A subagent with valid
+script grants gets `manage_scripts` wrapped (see "Script delegation"); the main agent
+keeps the unfiltered tool.
+
 ### Per-turn extra tools
 A caller of `enqueueMessage` can pass `extraTools` to give the agent additional tools for
 that one message. The queue stores them on the `QueueEntry`, so a retry (which re-queues
@@ -391,7 +397,7 @@ every `Agent.prompt()` call.
 | `manage_interlocutors` | ✓ | |
 | `manage_agents` | ✓ | |
 | `send_agent_message` | ✓ (main agent only) | |
-| `manage_scripts` | ✓ (main agent only) | |
+| `manage_scripts` | ✓ (main agent; subagents need `manage_scripts.<name>` grants) | |
 | `manage_plugins` | ✓ | |
 | `run_plugin_tool` | ✓ | |
 | `request_coding_task` | | `config.coder` present |
@@ -835,11 +841,9 @@ calls like it for a while. The first plugin to use this is the sysadmin plugin, 
 
 - **Manifest field.** A tool opts in with an `approval` field in its tool manifest
   (`/plugins/<plugin>/<tool>/manifest.json`). There are two forms:
-  - `{}` approves the tool as a whole. Every call of the tool shares one pending
-    request, and a grant covers every call of the tool.
+  - `{}` approves the tool as a whole. A grant covers every call of the tool.
   - `{ "parameter": "<name>" }` approves the tool per value of one of its declared
-    parameters. Calls with the same value of that parameter share one pending request,
-    and a grant covers every call with that value.
+    parameters. A grant covers every call with that value.
   Any other key in the field, a `parameter` that the tool does not declare, or a field
   that is not an object makes the app refuse the call with an error. The app does not
   guess what a malformed field means. A tool that declares `approval` and also a
@@ -855,8 +859,8 @@ calls like it for a while. The first plugin to use this is the sysadmin plugin, 
   item is checked on its own. `checkApproval` takes a required `origin`: the agent
   (`{ kind: "agent" }`) or a script (`{ kind: "script", scriptName }`), so a script's
   call is recorded as such and can be answered differently. The pending request keeps
-  the origin of the call that created it; if the agent and a script ask for the same
-  plugin, tool and scope, the first origin wins.
+  the origin of the call that created it; if the agent and a script make the same call
+  while it is pending, the first origin wins.
 - **Not gated.** The tools of an MCP plugin are never gated, whatever their manifest
   holds.
 - **Grants file.** A grant is the record that the owner approved a call. Grants are
@@ -902,11 +906,18 @@ calls like it for a while. The first plugin to use this is the sysadmin plugin, 
   "Approving by a reaction on Signal"). It is not in the list of pending requests, not in any log line, not in any error text and not in any
   message to the agent. When a notification fails, the reason the transport gives is
   sent to the agent with the secret cut out, because a transport's error message can
-  echo the message it could not send. There is at most one pending request per plugin, tool and scope. A second
-  call for the same scope and the same parameters gets the same wait text and does
-  not notify the owner again. A second call for the same scope with other parameters
-  is not shown to the owner; its result tells the agent that another call is already
-  waiting.
+  echo the message it could not send. A pending request is per call: it is keyed by
+  plugin, tool, scope parameter and scope value and the call's exact parameters,
+  compared as sorted JSON like a `once` grant. An identical repeated call from an
+  agent or a script shares that request, awaits the same decision and does not notify
+  the owner again. A call with other parameters, even for the same scope, gets its own
+  request, secret and notification. Each plugin and tool has at most 10 pending
+  requests at once, across all scopes and agents. A new call over that cap is refused
+  with a tool error that says too many calls of the tool are waiting and that the
+  agent must wait for the owner to answer them; the request is not added and the
+  owner is not notified. Pending requests expire one day after they were created.
+  Expired requests are pruned lazily on every access that reads or searches the list
+  (check, list, find, approve, deny), with no timer and no message to the agent.
 - **Durations and matching.** The owner picks one of four durations when approving:
 
   | Duration | A grant covers | Expires |
@@ -936,9 +947,10 @@ calls like it for a while. The first plugin to use this is the sysadmin plugin, 
   while the notification is still being sent: it waits for the outcome of the
   notification, so it is told to wait only if the owner was in fact asked, and
   gets the error if the notification fails. The rest of the text tells the agent that this is a wait, not a refusal,
-  and asks it not to call the tool again for that scope until the approval message
-  arrives, not to do the task another way, and to end its turn and tell the person that
-  the owner's approval is pending. The call returns at once instead of blocking because
+  asks it not to call the tool again with those parameters until the owner answers,
+  notes that the owner may approve or decline the call, says not to do the task
+  another way, and asks it to end its turn and tell the person that the owner's
+  approval is pending. The call returns at once instead of blocking because
   the queue runs one turn at a time, and a blocked call would stall every other
   message. A malformed `approval` field, a missing scope value, or a notification the
   owner could not receive is returned as a tool error instead. That includes the case
@@ -964,10 +976,24 @@ calls like it for a while. The first plugin to use this is the sysadmin plugin, 
   the agent to make the call again with exactly the same parameters and then continue
   the waiting task. For a script's call it names the script, tells the agent not to
   make the call itself because the script makes it on its next run, and says the agent
-  can run the script again if it was testing it with `manage_scripts run`. The message
-  goes through the queue like any other message, so it starts a new turn for that agent
-  once the queue is free. Neither function waits for that turn, and a grant stays in
-  place when its message cannot be delivered; the failure is logged.
+  can run the script again if it was testing it with `manage_scripts run`. When an
+  `hour`, `day` or `always` grant is written, every other pending request that the new
+  grant covers (same plugin, tool, scope parameter and scope value) is removed too,
+  and each gets its own approval message for its agent. A `once` grant covers only its
+  own request. The message goes through the queue like any other message, so it starts
+  a new turn for that agent once the queue is free. Neither function waits for that
+  turn, and a grant stays in place when its message cannot be delivered; the failure
+  is logged.
+- **Deny.** `deny(requestId)` and `denyWithSecret(secret)` (the secret compared like
+  `approveWithSecret`) each remove one pending request, write no grant, and queue a
+  message for the agent that made the call. For an agent's call it says the owner
+  declined the tool with those parameters, not to call it again with them, not to do
+  the task another way, and to tell the person who asked. For a script's call it says
+  the owner declined the call the script made and that it was not run. The message is
+  fire and forget like the approval message. A denial only removes access, so the web
+  path accepts either the request id or the secret: the approvals page denies a call
+  from its list by id, while the secret form is for the notification link and the
+  Signal bridge.
 - **Notification channel.** `notifyOwnerOfApprovalRequest` (`src/approval-notifier.ts`)
   sends the request to the owner on one channel, chosen by `chooseOwnerChannel`
   (`src/owner-channel.ts`). It uses the channel the owner last sent a direct message
@@ -980,8 +1006,9 @@ calls like it for a while. The first plugin to use this is the sysadmin plugin, 
   approval check drops the request and returns a tool error (see "Wait result").
   Otherwise the function returns the channel it used, and the wait text names it.
 - **Notification text.** The message holds a title, the agent's name, the plugin and
-  tool, one line per parameter, what each duration covers, and the link
-  `<publicHostname>/approvals#<secret>`, where `<secret>` is the request's secret. A
+  tool, one line per parameter, what each duration covers, the link
+  `<publicHostname>/approvals#<secret>`, where `<secret>` is the request's secret, and
+  a line that says the owner can deny the call from that link. A
   browser never sends the fragment of a URL to the server, so the secret is not in
   any request to the app and not in a request log. `approvalsLink()` and
   `redactApprovalLinks()` in `src/approval-link.ts`, which imports nothing, define
@@ -998,7 +1025,7 @@ calls like it for a while. The first plugin to use this is the sysadmin plugin, 
   value, because the names are keys of the call that the agent chooses. Each
   value is cut at 1500 characters. When a value is cut or a parameter line is dropped, the message
   says that the call is too long to show in full here and that the owner must open
-  the link to see it and approve. The text holds parameter values the agent
+  the link to see it and approve or deny it. The text holds parameter values the agent
   supplied, so it is sent in a form that is not parsed as markup, as far as each
   channel allows:
   - Telegram: with no parse mode.
@@ -1013,43 +1040,45 @@ calls like it for a while. The first plugin to use this is the sysadmin plugin, 
   On Telegram, when the text is still longer than 4096 characters after every
   parameter line was dropped (for example after a very long agent name), the
   bot sends a fixed notice with only the link and no buttons. That link ends with the
-  secret like every other link, so the request stays pending and can be approved on
-  the approvals page.
-- **Telegram buttons.** On Telegram the message carries four inline buttons, one per
-  duration, in two rows, only when it shows the whole call. A message that cut a
-  value or dropped a parameter line is sent without buttons, because a button would
-  approve a call that the owner could not see in full. The polling loop asks Telegram for `message` and
+  secret like every other link, so the request stays pending and can be approved or
+  denied on the approvals page.
+- **Telegram buttons.** On Telegram the message carries five inline buttons: one per
+  duration in two rows, and a Deny button in a row of its own below them, only when
+  it shows the whole call. A message that cut a value or dropped a parameter line is
+  sent without buttons, because a button would approve or deny a call that the owner
+  could not see in full. The polling loop asks Telegram for `message` and
   `callback_query` updates (`allowed_updates` in `src/telegram.ts`), and a callback
   never reaches the queue. `handleTelegramApprovalCallback` (`src/telegram-approval.ts`)
   runs only when all of these hold, and answers every callback with a text either way:
   - The user who tapped is one of the owner's Telegram identities in `[owner]`.
   - The message that holds the button is in a private chat whose chat ID is also one
     of the owner's Telegram identities.
-  - The callback data is a request ID and one of the four durations, separated by a
-    colon. The data is parsed, never trusted. The buttons carry the request ID and
-    not the secret. The approval by ID is allowed on this path only because the two
-    checks above prove that the owner tapped a button in the owner's own private
-    chat, which a page the agent published cannot do.
+  - The callback data is a 32-character lowercase hexadecimal request ID and one of
+    the four durations or `deny`, separated by exactly one colon. The data is parsed,
+    never trusted. The buttons carry the request ID and not the secret. Approving or
+    denying by ID is allowed on this path
+    only because the two checks above prove that the owner tapped a button in the
+    owner's own private chat, which a page the agent published cannot do.
   A callback whose `from` or `message` is missing or not an object, or whose message
   has no `chat`, is answered when it has an id and then ignored. The fields are
   checked before they are read, so a malformed callback cannot throw out of the
   handler and leave the poll loop fetching the same update.
-  After an approval the bot appends the outcome to the message, or only removes the
-  buttons when Telegram sent the message without its text. When the request is no
-  longer pending, the buttons are removed. When the grants file cannot be read or
-  written, the callback is answered with the error and the buttons stay, so the owner
-  can tap again after repairing the file.
-- **Signal reactions.** On Signal the owner approves by reacting to the notification
-  instead. The message names the reaction for each duration. The secret is in the link
-  of the message, where the owner reads it, and the app also passes it to the Signal
-  bridge in the `approvalSecret` field of the bridge's `/send` request, so that the
-  bridge can approve the request on a reaction. The legend and the secret are sent only
-  with a complete message, for the reason the Telegram buttons have, and only when the
-  text with the legend is at most 2000 UTF-8 bytes (see "Approving by a reaction on
-  Signal"). Any other notification on Signal says that reactions do not work on it.
-  `always` stays on the link. The checks the bridge makes on a
-  reaction, and the reaction it sends back with the outcome, are in "Approving by a
-  reaction on Signal".
+  After an approval or a denial the bot appends the outcome to the message, or only
+  removes the buttons when Telegram sent the message without its text. When the
+  request is no longer pending, the buttons are removed. When the grants file cannot
+  be read or written, an approval callback is answered with the error and the buttons
+  stay, so the owner can tap again after repairing the file.
+- **Signal reactions.** On Signal the owner approves or denies by reacting to the
+  notification instead. The message names the reaction for each duration and for
+  denying. The secret is in the link of the message, where the owner reads it, and the
+  app also passes it to the Signal bridge in the `approvalSecret` field of the bridge's
+  `/send` request, so that the bridge can approve or deny the request on a reaction.
+  The legend and the secret are sent only with a complete message, for the reason the
+  Telegram buttons have, and only when the text with the legend is at most 2000 UTF-8
+  bytes (see "Approving by a reaction on Signal"). Any other notification on Signal
+  says that reactions do not work on it. `always` stays on the link, which also denies.
+  The checks the bridge makes on a reaction, and the reaction it sends back with the
+  outcome, are in "Approving by a reaction on Signal".
 - **Why the web approval needs a secret.** The agent can publish pages with
   `manage_pages`, and they are served at `/pages/...`, on the same origin as the web
   interface and the API. Authentication is HTTP Basic, which the browser attaches to
@@ -1062,11 +1091,11 @@ calls like it for a while. The first plugin to use this is the sysadmin plugin, 
   script cannot read, because it is given only to the owner, inside the notification
   message, and is shown nowhere else. On Signal, the app also passes the secret to
   the Signal bridge, in the `approvalSecret` field of the `/send` request by which the
-  app has the bridge send the notification. The bridge uses it only to approve the
+  app has the bridge send the notification. The bridge uses it to approve or deny the
   request when the owner reacts to that message, and only when the notification is
   complete and fits an inline Signal message. For an oversized notification the app
   sends the full text, with its link, but withholds `approvalSecret`, so a reaction
-  to that message does nothing and the owner approves through the link.
+  to that message does nothing and the owner approves or denies through the link.
 - **What the secret does not stop.** The secret separates the owner's approval from a
   script on an agent page. It does not isolate agent pages from the owner's session.
   Until they are isolated (a sandbox header or a separate origin), a script on such a
@@ -1107,19 +1136,20 @@ calls like it for a while. The first plugin to use this is the sysadmin plugin, 
   name, which the agent chooses as a key of the call. Each request also shows the
   same one-line escaped form of the call that the notification shows. The Settings
   screen links to the page. The page reloads its data every 5 seconds. The page and
-  its four endpoints require the app password; none is in `isPublicRoute()`. The page
+  its five endpoints require the app password; none is in `isPublicRoute()`. The page
   builds its HTML from `createElement` and `textContent` and never uses `innerHTML`,
   because the agent and the plugin supply the strings it shows.
   - The page opened from the Settings screen, without a secret in its address, shows
-    the list of waiting requests without approve buttons, with the text "Open the
-    link in the approval message to approve.", and the list of grants with their
-    Revoke buttons.
+    the list of waiting requests: approve buttons are absent, the text says "Open the
+    link in the approval message to approve.", and every request has a Deny button,
+    followed by the list of grants with their Revoke buttons.
   - The page opened from the notification link, `.../approvals#<secret>`, shows the
     one request the secret belongs to above the lists, with four approve buttons
-    (This time, 1 hour, 1 day, Always). The page sends the secret to the server only
-    in the body of a POST, never in a query string or a path, which would end up in a
-    request log. After the approval, or when the secret belongs to no waiting
-    request, that place says "This request is no longer waiting.".
+    (This time, 1 hour, 1 day, Always) and a Deny button next to them. The page sends
+    the secret to the server only in the body of a POST, never in a query string or a
+    path, which would end up in a request log. After an approval or a denial, or when
+    the secret belongs to no waiting request, that place says "This request is no
+    longer waiting.".
   - The page script reads the secret from the fragment once, at start, and replaces
     the address of the tab with `/approvals` (no fragment) at once through
     `history.replaceState`. Otherwise the link would stay in the history of the tab,
@@ -1144,10 +1174,11 @@ calls like it for a while. The first plugin to use this is the sysadmin plugin, 
     64-character hexadecimal secret needed that bridging, because a mail
     program could wrap it. The cost of the unbroken rule is that a secret with
     a space or a line break inside it is redacted only up to that break. The
-    secret is ten characters and the link is the last line of the message, so
+    secret is ten characters and the link is near the end of the message, so
     this is accepted.
   - Revoking needs no secret. A revoke only removes access, so a page acting as the
-    owner can do no more than take approvals away.
+    owner can do no more than take approvals away. Denying by id from the list needs
+    no secret for the same reason.
   - `GET /api/approvals` returns `{ pending, grants }`. A pending request holds `id`,
     `plugin`, `tool`, `parameter`, `scope`, `parameters` (a list of
     `{ name, value, escaped }`: the whole value, with only zero-width and
@@ -1170,6 +1201,13 @@ calls like it for a while. The first plugin to use this is the sysadmin plugin, 
     not a JSON object, `secret` is not a string or the duration is unknown, `415`
     when the content type is not `application/json`, and `500` with the error when
     the grants file could not be read or the grant could not be written.
+  - `POST /api/approvals/deny` takes a JSON object with exactly one of `id` (the
+    request's ID, used by the Deny button in the list) or `secret` (the notification
+    link's secret, for the secret view and the Signal bridge). It answers `200` with
+    `{ "denied": true }`, removes the pending request and writes no grant. It answers
+    `404` when no pending request matches, `400` when the body is not a JSON object or
+    does not hold exactly one string of `id` or `secret`, and `415` when the content
+    type is not `application/json`. The secret is never logged or returned.
   - `POST /api/approvals/revoke` takes `{ id }`, the grant's ID, and answers `200` with
     `{ "revoked": true }`. It answers `404` when no grant has that ID. A revoked grant
     stops matching calls at once.
@@ -1212,6 +1250,20 @@ most 32 characters and is never truncated; two names cannot map to one user, and
 the `script_` prefix differs from the plugin prefix `plug_`. `/scripts` and its
 cache are separate from plugin storage and from the plugin cache volume.
 
+### Python helper module
+The `plugin-runner` image installs a standard-library-only module at
+`/usr/local/lib/stavrobot/stavrobot.py` (root-owned, mode 0444). Stored script runs
+get it through `PYTHONPATH=/usr/local/lib/stavrobot` from `buildStoredScriptEnv()`, so
+`import stavrobot` works in plain Python and `uv run` scripts without adding a
+dependency. Plugin tool runs and init scripts do not set `PYTHONPATH`, so plugins
+cannot import it. The module exposes `sql(sql, params=None)` (returns `{rowCount,
+rows}`), `llm(prompt, system=None, model=None, schema=None)` (returns the `result`
+value) and `plugin(plugin, tool, parameters=None)` (returns the output text). It posts
+JSON to `/api/scripts/sql`, `/api/scripts/llm` and `/api/scripts/tool-call` with
+`STAVROBOT_API_URL` and `STAVROBOT_TOKEN`, and raises `RuntimeError` with the HTTP
+status and the server's `error` text on failure, without including the token. A
+missing environment variable is reported by name and never with the token.
+
 ### Endpoints
 All use the same Basic Auth check as the rest of `plugin-runner`:
 - `GET /scripts` returns `{ scripts: [name, ...] }`, sorted, listing directories
@@ -1247,7 +1299,10 @@ All use the same Basic Auth check as the rest of `plugin-runner`:
   `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`, `HOME`); the run uses the existing cache
   paths and does not repair their ownership. When `token` is present it is
   exposed as `STAVROBOT_TOKEN` and the app base URL as `STAVROBOT_API_URL`
-  (`http://app:3000`); the token is never logged. The response is `200` with
+  (`http://app:3000`); the token is never logged. The stored script environment is
+  built by `buildStoredScriptEnv()` (`buildScriptEnv()` plus
+  `PYTHONPATH=/usr/local/lib/stavrobot` for the Python helper module); plugin runs use
+  `buildScriptEnv()` alone and do not get that path. The response is `200` with
   `{ exitCode, stdout, stderr, timedOut }`; `exitCode` is `null` when the process
   was killed or failed to spawn. The deadline stays active until the run settles.
   When the run ends (normal exit, timeout, output limit or spawn error), a short
@@ -1279,9 +1334,19 @@ another account after UIDs were reassigned could be read or modified by that
 account. Each script has its own user, data directory, `HOME` and uv cache, so
 one script cannot read another script's or a plugin's code, data or config.
 
+### Settings page
+
+The settings UI lists scripts at `GET /settings/scripts` and runs them through
+`POST /api/settings/scripts/run`. It reads names with `GET /scripts` and each script with
+`POST /scripts/read` (never `data/`), matches subagent grants with `buildScriptGrantSet`,
+and runs as the main agent with the 300-second maximum timeout via the shared
+`runScriptForAgent`. A run's output is returned to the page only; it does not enqueue a
+message or touch the conversation.
+
 ### manage_scripts tool (src/scripts.ts)
-The main agent manages scripts with the `manage_scripts` tool; subagents never get
-it, even if `allowed_tools` lists it. The actions are:
+The main agent manages scripts with the unfiltered `manage_scripts` tool and has full
+access to every script. Subagents get a wrapped copy only when they have one or more
+`manage_scripts.<name>` grants (see "Script delegation"). The main agent's actions are:
 - `write` calls plugin-runner `POST /scripts/write` with `{ name, content }`;
   plugin-runner validates the `[a-z0-9-]{1,25}` name rule and rejects a bad name.
   If the response contains `syntaxError`, it is appended to the success message
@@ -1298,8 +1363,9 @@ it, even if `allowed_tools` lists it. The actions are:
   script's content.
 - `run` calls the shared `runScriptForAgent(agentId, scriptName, { timeoutSeconds? })`
   function (default 30 seconds, maximum 300) and returns the exit code, stdout and
-  stderr. The shared function is also what the scheduler and the script-call token
-  endpoint use. It sends `POST /scripts/run` through `internalHttpRequest`
+  stderr. Its help tells the agent to use this to test a script manually before
+  scheduling it. The shared function is also what the scheduler and the script-call
+  token endpoint use. It sends `POST /scripts/run` through `internalHttpRequest`
   (`src/internal-fetch.ts`), which uses `node:http` rather than built-in fetch:
   fetch's undici defaults time out waiting for response headers and body chunks at
   300 seconds, too short for a run at the 300-second script limit, while
@@ -1313,14 +1379,53 @@ it, even if `allowed_tools` lists it. The actions are:
 - `delete` first checks `cron_entries` for the script; while any entry references
   it, the delete is refused with the referencing entry ids, before anything is
   removed. Otherwise it calls `POST /scripts/delete`.
+- The tool description advertises that scripts can call plugin tools, execute
+  parameterized SQL and make stateless model calls, and that Python scripts can import
+  the bundled `stavrobot` module (`sql`, `llm`, `plugin`) or use the same HTTP
+  endpoints directly.
 - `help` is the authoring guide: one executable file with a shebang (including the
   uv PEP 723 form), working directory is the persistent data directory, no
   parameters or secrets, stdout is the message to the agent, print nothing when
   there is nothing to report (empty stdout means a cron run would not notify the
   agent), non-zero exit is reported as a failure, stdout and stderr are each
-  limited to 1 MB, and the plugin-tool call interface (`STAVROBOT_API_URL`,
-  `STAVROBOT_TOKEN`, request/response shapes, pending approvals, and a short uv
-  example).
+  limited to 1 MB, all tool, model and SQL calls have real immediate effects with no
+  dry run, run a script manually before scheduling it, and the plugin-tool, SQL and
+  model call interfaces (`STAVROBOT_API_URL`, `STAVROBOT_TOKEN`, the Python
+  `stavrobot` helpers and the same HTTP endpoints as fallback, request/response
+  shapes, pending approvals, the SQL and model grant rules, model selection, JSON
+  Schema draft-07 constraints, errors, run limits, the per-request connection, script
+  delegation and grants, and working uv examples).
+
+### Script delegation
+- `allowed_tools` may hold `manage_scripts.<name>` entries for exact script names
+  matching `[a-z0-9-]{1,25}`. `buildScriptGrantSet` (`src/agent/plugins.ts`) parses
+  them; bare `manage_scripts` and wildcard entries are ignored at runtime, and
+  `manage_agents` create and update reject them as invalid. Grants live in the
+  subagent's `allowed_tools` row and persist until removed with `manage_agents update`.
+  There are no schema or ownership changes.
+- When a subagent has any valid script grant, `filterToolsForSubagent` includes
+  `manage_scripts` wrapped by `wrapManageScriptsForSubagent`. The wrapper appends the
+  sorted granted names to the tool description and allows `help`; `list` returns only
+  the granted names; `delete` and unknown actions are refused; `write`, `read`, `edit`
+  and `run` succeed only when `name` is an exact granted name. It never enumerates
+  other scripts, and the subagent cannot delete scripts. The wrapper rechecks the
+  live `allowed_tools` row with `loadAgent` at every tool dispatch, so a grant removed
+  during a turn stops the next script action or listing.
+- A subagent with a grant still cannot schedule: scheduling a script on a cron entry
+  is controlled by `manage_cron`, and only the main agent can set `script` on a cron
+  entry, though the main agent can create or update an entry owned by a subagent with
+  `agent_id`. That entry's run uses the subagent's agent id and script name.
+  Revocation takes effect at execution: the wrapped tool rechecks grants at dispatch,
+  and SQL authorization is read from the live row on each `/api/scripts/sql` request
+  and again over the already checked-out connection immediately before the SQL runs.
+- Plugin-tool permissions stay tied to the run's owning agent and its `allowed_plugins`,
+  unchanged by script grants.
+- Security warning for the main agent: do not grant scripts to communications agents
+  that talk to outside people, groups, or other bots. Editing a granted script gives
+  that agent full database authority through the script, including the ability to
+  change permission records such as `agents.allowed_tools` and
+  `agents.allowed_plugins`, and can change what future privileged runs of the script
+  do.
 
 ### Cron script entries
 Migration 7 adds `script TEXT NOT NULL DEFAULT ''` and
@@ -1329,11 +1434,13 @@ means the entry behaves exactly as before. `manage_cron` accepts optional `scrip
 and `timeout_seconds` (1..300) on create and update; an empty script string on
 update removes the script. A non-empty script must currently exist in plugin-runner
 (`listScriptNames`) when saved. Only the main agent may set `script` on create or
-update (a subagent passing any script value is refused); the main agent can create or
-update a script entry owned by a subagent with `agent_id`, and the run uses the entry's
-owning agent id because a script's data directory is shared across its runs.
-`manage_cron` help notes that a recurring script calling an approval-gated plugin tool
-should be approved for a duration longer than "once".
+update (a subagent passing any script value is refused, even for a script granted with
+`manage_scripts.<name>`); the main agent can create or update a script entry owned by a
+subagent with `agent_id`, and the run uses the entry's owning agent id because a
+script's data directory is shared across its runs. A subagent-owned run can execute SQL
+only while that subagent holds `manage_scripts.<name>` for the exact script; otherwise
+its SQL calls get 403. `manage_cron` help notes that a recurring script calling an
+approval-gated plugin tool should be approved for a duration longer than "once".
 
 On each tick, an entry with a script is fired without awaiting inside the tick. An
 in-memory set tracks entry ids with a run in progress; a fire while the same entry
@@ -1394,12 +1501,109 @@ message.
   or missing tokens get `401 {"error":"Unauthorized"}` with no detail. It requires
   `Content-Type: application/json` (else 415) and a JSON body `{ plugin, tool,
   parameters }` where `parameters` is an object (batch arrays are rejected; max body
-  1 MiB, else 413). It is the only endpoint a token can call; a cross-site page
-  cannot know a live token, so skipping the central cross-site write check is safe.
+  1 MiB, else 413). It is one of the three endpoints a run token can call (the others
+  are `POST /api/scripts/sql` and `POST /api/scripts/llm`); a cross-site page cannot
+  know a live token, so skipping the central cross-site write check is safe.
   Success returns `200 {"output":"<tool text output>"}`. Refusals/errors return
   `{"error":"<same text the agent would see>"}`: malformed request or invalid names
   `400`, refusals and approval errors `403`, pending approval `409`, tool failure
   `502`. Script callers never write tool output files to disk, and none are returned.
+
+### Script SQL calls
+- `POST /api/scripts/sql` is public in `isPublicRoute()` and authenticated only by
+  `Authorization: Bearer <run token>` (exact map lookup), the same as the tool-call
+  route. Unknown, ended, deadline-passed or missing tokens get
+  `401 {"error":"Unauthorized"}` with no detail. It requires
+  `Content-Type: application/json` (else 415) and a JSON body `{ sql, params? }` where
+  `sql` is a non-empty string and `params` is an array when present; an invalid body is
+  `400`, and the body is capped at 1 MiB (else `413`).
+- Runs of the main agent, and runs of a subagent granted the running script with
+  `manage_scripts.<name>`, may execute SQL. Before reading the body, the handler checks
+  the live run token: the main agent is allowed directly, and any other agent is
+  loaded with `loadAgent` and checked with `buildScriptGrantSet(agent.allowedTools)` for
+  the token's `scriptName`. A run without the grant gets
+  `403 {"error":"Only the main agent or a subagent granted this script can execute SQL from a script."}`.
+  The token and run deadline are rechecked after the body is read, after a database
+  connection is acquired, and again just before the SQL runs. The grant is read from
+  the live `agents` row on each request and rechecked over that already checked-out
+  connection immediately before the SQL runs, avoiding a second pool connection;
+  removing it from `allowed_tools` therefore stops a request that was waiting for a
+  connection or setup as well as later calls.
+  SQL runs with the app's full database privileges, including the ability to change
+  permission records such as `agents.allowed_tools` and `agents.allowed_plugins`.
+- Each request takes a dedicated connection from the pool and always releases it with
+  `client.release(true)` after the query, an error or cancellation, which destroys it.
+  Session state such as `SET` therefore cannot leak to another request or back into the
+  pool. An explicit transaction is confined to one request's SQL (for example
+  `BEGIN; ...; COMMIT` in one parameterless multi-statement query) and cannot span
+  requests. Before running the SQL, the handler reads `pg_backend_pid()` and sets
+  `statement_timeout` to the time remaining until the run deadline. In-flight SQL is
+  cancelled when the run ends, its deadline passes, or the caller disconnects, using
+  `pg_cancel_backend` over a dedicated `pg.Client` outside the shared pool so a
+  saturated pool cannot block cancellation. A failed cancellation or a `false` result
+  is retried a bounded number of times while the same query is still pending, and the
+  `statement_timeout` from the remaining run deadline stays as the backstop.
+  Cancellation is best-effort: a statement may still complete or commit before the
+  cancellation takes effect, and no rollback is guaranteed from the app's side. The
+  query connection is still destroyed in `finally` once the query settles. The SQL
+  runs with the supplied bound parameters (`$1`, `$2`, ...) and has real immediate
+  effects, with no dry run. `200` returns `{ rowCount, rows }`; when a multi-statement
+  simple query returns an array, the last statement's result is reported. A PostgreSQL
+  error, including a cancellation, is `400 {"error": "<message>"}`. The handler logs
+  the agent id but never the SQL text, parameters, or token.
+- Permissions, plugin allow-lists, networking and credentials are unchanged by this
+  route. Scripts still reach the database only through the app over the default
+  network.
+
+### Script LLM calls
+- `POST /api/scripts/llm` is public in `isPublicRoute()` and authenticated only by
+  `Authorization: Bearer <run token>`, the same as the SQL and tool-call routes.
+  Unknown, ended, deadline-passed or missing tokens get `401 {"error":"Unauthorized"}`
+  with no detail. It requires `Content-Type: application/json` (else 415) and a JSON
+  object body `{ prompt, system?, model?, schema? }`. `prompt` must be a non-empty
+  string, `system` a string when present and `model` a non-empty string when present;
+  anything else is `400`. The body is capped at 1 MiB (else `413`).
+- Permissions are the same as for SQL: runs of the main agent, and runs of a subagent
+  granted the running script with `manage_scripts.<name>`, may call the model. Before
+  reading the body, the handler checks the live run token and the grant from the live
+  `agents` row. A run without the grant gets
+  `403 {"error":"Only the main agent or a subagent granted this script can call the model from a script."}`.
+  The token, deadline and grant are rechecked before the model call. The handler logs
+  the agent id but never the prompt, system text, schema, token or credentials.
+- `runStatelessPrompt` (`src/llm.ts`) sends one user message through Pi's `complete`
+  with the configured provider and `getApiKey(config)`, no tools and `maxRetries: 0`,
+  and does not create an agent turn or touch conversation history. Without `model` it
+  uses the configured model; with `model` it resolves that model from the same
+  configured provider. A custom `baseUrl` uses the override as the model id against
+  the same endpoint. An unknown model override or unknown configured model is refused
+  rather than falling back or routing to another provider; unlike the main agent, this
+  path never uses the fallback model. A response with a non-`stop` stop reason or
+  unexpected tool calls is refused.
+- A supplied `schema` is a JSON Schema draft-07 object or boolean. Schema compilation
+  before the call and validation of the reply each run in a separate worker with a
+  five-second limit. Cancelling the call stops the active worker. At most four
+  validation workers run at once, each with a 64 MB old-generation heap limit; a call
+  over the limit fails with `"Schema validation is overloaded; try again later."`,
+  and capacity is released when a worker exits. Each worker uses a fresh Ajv instance,
+  checks only own properties and rejects non-finite numbers.
+  `format` is not enforced. Local references resolve, remote references are not
+  fetched and unresolved ones fail, and an unsupported `$schema` (such as draft
+  2020-12), `$async` or a malformed schema is rejected as `Invalid schema.` before the
+  model is called. The schema is appended to the system prompt as an instruction to
+  reply with only JSON. Without a schema, `200` returns `{"result": "<text>"}`. With a
+  schema, the response text must be raw JSON (code fences and surrounding prose fail)
+  that validates against the schema, and `200` returns `{"result": <parsed value>}`.
+  Empty text, invalid JSON and schema mismatches are `400` errors. Provider request and
+  authentication failures return `502` with `"Model request failed."` or
+  `"Model authentication failed."`; original provider error text is not logged or
+  returned.
+- An `AbortController` signals the model call. It is aborted when the run ends
+  (`registerRunCancellation`), when the run deadline passes (a timer set to the
+  remaining run time) and when the caller disconnects. An aborted call on an open
+  connection returns `401 {"error":"Unauthorized"}`; a disconnected caller gets no
+  response. The call cannot outlive the script's 1 to 300 second timeout (default 30).
+  Permissions, plugin allow-lists, networking and credentials are unchanged by this
+  route.
 
 ---
 
@@ -1476,10 +1680,11 @@ of the token. Existing rows get no tokens.
     `[openaiApi]` inside the handler; see "OpenAI-compatible API")
   - `POST /bot/message` and `POST /bot/verify` (the peer bot cannot send this app's
     password; see "Bot channel" for how the message route authenticates the sender)
-  - `POST /api/scripts/tool-call` (scripts authenticate with a per-run bearer token
-    instead of the app password; see "Script plugin-tool calls and run tokens"). A
-    browser cannot know a live token, so being skipped by the cross-site write check
-    is safe: the token is not ambient browser authority.
+  - `POST /api/scripts/tool-call`, `POST /api/scripts/sql` and `POST /api/scripts/llm`
+    (scripts authenticate with a per-run bearer token instead of the app password; see
+    "Script plugin-tool calls and run tokens", "Script SQL calls" and "Script LLM
+    calls"). A browser cannot know a live token, so being skipped by the cross-site
+    write check is safe: the token is not ambient browser authority.
 - `POST /api/pages/*/mutations/*` is deliberately not public. Its access follows the
   page's visibility: private and public pages require the main password, protected pages
   require one of the page's tokens. It also requires a JSON content type as CSRF
@@ -1632,6 +1837,23 @@ public.
   send tool for a channel that is not configured) is listed as not available. Times are in
   the server's time zone. On mobile it has no tab of its own and
   keeps the Settings tab active.
+- `GET /settings/scripts` is a server-rendered page listing every standalone script with
+  its full source (escaped), the cron entries that run it (note, schedule and owning agent
+  name), the subagents whose `allowed_tools` grant `manage_scripts.<name>` (parsed with
+  `buildScriptGrantSet`, the same rule as runtime), and a Run button. Each script is a
+  native `<details>` row, collapsed by default, whose header shows the script name and its
+  scheduled-job count. Data comes from `listScriptNames()` plus one `POST /scripts/read`
+  per script in parallel, and from `listCronEntries` and `listAgents`. It never reads a
+  script's `data/` directory. On mobile it has no tab of its own and keeps the Settings tab
+  active. `POST /api/settings/scripts/run` (JSON `{ name }`, `Content-Type:
+  application/json`) runs the script with `runScriptForAgent(mainAgentId, name, {
+  timeoutSeconds: MAX_SCRIPT_TIMEOUT_SECONDS })`, returns its `ScriptRunResult` as JSON,
+  and maps a runner `errorStatus` of 400, 404 or 409 to that HTTP status, otherwise 200.
+  The page script asks for confirmation, disables the button while the run is in flight,
+  and renders the exit code, timed-out flag, stdout and stderr (or the error text) with
+  `textContent` only. Run output goes only to the page and is never sent to an agent or
+  saved in the conversation. Both routes use the default auth and the central cross-site
+  write check; neither is public.
 - `GET /settings/allowlist`, `GET /settings/plugins`, `GET /settings/config`,
   `GET /settings/config/text`, `GET /approvals`, `GET /login`, `GET /explorer`, and `GET /signal/captcha` serve the
   remaining pages. `GET /plugins` redirects to `/settings/plugins`.
@@ -1771,7 +1993,13 @@ Exactly one of these must be set in `config.toml`:
   `@earendil-works/pi-ai/providers/all` and uses its `auth.oauth` implementation.
   Existing untagged OAuth records are normalized in memory; an expired credential is
   refreshed with `oauth.refresh(credential, AbortSignal.timeout(30_000))` and written
-  back with its `"oauth"` type tag. `oauth.toAuth(credential)` derives the API key.
+  back with its `"oauth"` type tag. Concurrent refreshes for the same auth file and
+  provider share one bounded in-flight refresh; it re-reads the file before saving,
+  updates only that provider when the stored credential still matches the one refreshed,
+  preserves other providers and newer logins, and does not restore removed credentials.
+  A waiting script's cancellation stops only its wait promptly. Normal callers keep
+  their retry loop outside the shared refresh. `oauth.toAuth(credential)` derives the
+  API key.
 
 When the library's `oauth.login()` asks which login method to use (a `select` prompt),
 `src/login.ts` prefers the headless methods in the order `copy_code`, `device_code`,
@@ -1988,7 +2216,7 @@ stream callbacks and answers its own request.
 | `"coder"` | Coder agent callback |
 | `"plugin:<name>/<tool>"` | Async plugin tool callback |
 | `"agent"` | Main agent to subagent message, or a forwarded subagent final response |
-| `"approval"` | Approval message: tells the agent that made a pending call that the owner approved it (see "Approvals") |
+| `"approval"` | Approval or denial message: tells the agent that made a pending call what the owner decided (see "Approvals") |
 | `"upload"` | File upload trigger |
 
 Internal sources (`cli`, `cron`, `coder`, `plugin:*`, `upload`) route to the main agent
@@ -2226,26 +2454,27 @@ uses a 3 s connection timeout to keep a slow typing request from delaying `/send
 
 ### Approving by a reaction on Signal
 
-Signal has no buttons, so on Signal the owner can approve a pending request by reacting to
-its notification. The app and the bridge share the work:
+Signal has no buttons, so on Signal the owner can approve or deny a pending request by
+reacting to its notification. The app and the bridge share the work:
 
 - The app (`src/approval-notifier.ts`) sends the notification with `plainText` and, only
   when the message is complete (the same rule as the Telegram buttons: the whole call is
-  shown), adds one line naming the reaction for each duration and sends the secret in the
-  `approvalSecret` field of `/send`. The three reactions, compared after U+FE0F is
-  stripped, are `👍` for `once`, `🕐` for `hour` and `📅` for `day`. `always` is not
-  available as a reaction; the owner approves it through the link. An incomplete message
+  shown), adds one line naming the reaction for each duration and for denying, and sends
+  the secret in the `approvalSecret` field of `/send`. The four reactions, compared after
+  U+FE0F is stripped, are `👍` for `once`, `🕐` for `hour`, `📅` for `day` and `👎` to
+  deny. `always` is not available as a reaction; the owner approves it through the link.
+  An incomplete message
   has a line saying that reactions do not work on it in place of the reaction line, and no
   `approvalSecret`, and so does a complete one whose text
   with the reaction line is longer than 2000 UTF-8 bytes: signal-cli 0.14.5 moves the
   text of a longer message out of the inline body, and a reaction to it cannot be
   matched to the message the bridge sent. The app withholds `approvalSecret` for such
   a notification, so a reaction to it does nothing, but still sends the whole text with
-  its link, which Signal delivers as a long message, so the owner can still approve
-  through the link. The lock on the bridge's map is held only for the map itself, never
-  during a call to signal-cli or the app, and an approval removes its entry with a
+  its link, which Signal delivers as a long message, so the owner can still approve or
+  deny through the link. The lock on the bridge's map is held only for the map itself,
+  never during a call to signal-cli or the app, and an answer removes its entry with a
   removal that tolerates the entry being gone, because the 100-entry bound can evict
-  it while the approval request is in flight.
+  it while the request is in flight.
 - For an inbound message whose `dataMessage.reaction` is an object, the bridge acts only
   when all of these hold, and otherwise logs the reason and ignores the event:
   - `dataMessage` has no `groupInfo`.
@@ -2256,19 +2485,19 @@ its notification. The app and the bridge share the work:
   - `sourceNumber` or `sourceUuid` of the envelope equals the recipient stored with that
     timestamp.
   - `isRemove` is not true.
-  - The emoji, after U+FE0F is stripped, is one of the three above.
-- Then the bridge POSTs `{ secret, duration }` to `app:3000/api/approvals/approve` with a
-  JSON content type and its own Basic auth, the same as for `/chat`. No new endpoint is
-  involved and the secret is the only credential, so a reaction cannot be turned into an
-  approval by a timestamp or a request ID alone.
+  - The emoji, after U+FE0F is stripped, is one of the four above.
+- Then, for an approval, the bridge POSTs `{ secret, duration }` to
+  `app:3000/api/approvals/approve`, and for a denial it POSTs `{ secret }` to
+  `app:3000/api/approvals/deny`, both with a JSON content type and its own Basic auth,
+  the same as for `/chat`. The secret is the only credential, so a reaction cannot be
+  turned into an approval or a denial by a timestamp or a request ID alone.
 - A `200` makes the bridge send a `✅` reaction on the notification and a `404` a `❌`
   one (the request is no longer waiting), both with signal-cli's `sendReaction`, with
   `recipient` set to the stored recipient, `targetAuthor` to the bot's number and
   `targetTimestamp` to the notification's timestamp. In both cases the map entry is
-  dropped, so one reaction approves at most once. Any other status or a failed request
+  dropped, so one reaction is answered at most once. Any other status or a failed request
   is logged and leaves the entry in place, so the owner can react again after the fault
-  is fixed. Removing a reaction, a reaction that denies, and a reaction in WhatsApp or
-  email are not supported.
+  is fixed. Removing a reaction, and reactions on WhatsApp or email, are not supported.
 
 ---
 
@@ -2290,12 +2519,14 @@ its notification. The app and the bridge share the work:
 | `src/config-page.ts` | Config form page and raw text editor page |
 | `src/search.ts` | `db_search` tool: full-text + optional semantic search with RRF merge |
 | `src/plugin-tools.ts` | `manage_plugins`, `run_plugin_tool`, `request_coding_task` tools; shared `preparePluginToolCall` checks and `runPreparedPluginTool` run |
-| `src/scripts.ts` | `manage_scripts` tool, shared `runScriptForAgent`, run tokens, and `POST /api/scripts/tool-call` handler |
+| `src/scripts.ts` | `manage_scripts` tool, shared `runScriptForAgent`, run tokens, script read helper, and `POST /api/scripts/tool-call` and `POST /api/scripts/sql` handlers |
+| `src/scripts-page.ts` | `GET /settings/scripts` script page and `POST /api/settings/scripts/run` handler |
 | `src/stored-files.ts` | Permanent file store: the directory constant, the id check (`isStoredFileId`), the disk path for an id, and the row-by-id lookup used by `GET /files/<id>` (`handleStoredFileRequest` in `src/index.ts`) |
 | `src/stored-files-tool.ts` | `manage_stored_files` tool (save, list, get, delete) |
 | `src/allowlist.ts` | Allowlist load/save/check; email glob matching |
 | `src/approvals.ts` | Approval check before `run_plugin_tool` reaches plugin-runner; pending requests with their secrets (in memory) and grants (JSON file); `approve()` (Telegram, by request ID), `approveWithSecret()` (web, by secret) and `revoke()` |
 | `src/agents-page.ts` | `GET /settings/agents` read-only subagent page |
+| `src/page-helpers.ts` | Shared page rendering helpers and schedule/time formatting for the Agents and Scripts pages |
 | `src/approvals-page.ts` | `GET /approvals` page and the `/api/approvals` endpoints |
 | `src/approval-notifier.ts` | Text of an approval request and its delivery to the owner on one channel |
 | `src/owner-channel.ts` | Choice of the channel used to reach the owner |

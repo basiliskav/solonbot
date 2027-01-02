@@ -563,6 +563,9 @@ These require auth.
   `id` is not accepted: the `pending` list is readable by any page on this origin,
   so only the secret proves that the request comes from the owner. `404` if no
   waiting call has that secret. No approval is given in that case.
+- `POST /api/approvals/deny`: body `{ "id": "<request id>" }` or
+  `{ "secret": "<secret from the approval message>" }`. Declines the waiting call.
+  `404` if no waiting call matches.
 - `POST /api/approvals/revoke`: body `{ "id": "<grant id>" }`. Takes back an
   approval. `404` if no approval has that ID. Revoking needs no secret, because it
   only takes an approval away.
@@ -596,14 +599,27 @@ Both `PUT` routes restart the app after a successful save.
   `waiting_for_scan`, `connected`, `logged_out` or `gave_up`), with the QR code as
   `qrSvg` while waiting for a scan.
 
+### Scripts
+
+- `POST /api/settings/scripts/run`: body `{ "name": "<script>" }`, requires
+  `Content-Type: application/json`. Runs the script as the main agent with a 300-second
+  timeout and returns its result as `{ "exitCode", "stdout", "stderr", "timedOut" }`,
+  plus `error` and, when the runner refused the run, an optional `errorStatus`. A runner
+  `400`, `404` or `409` is returned as that HTTP status; every other run error returns
+  `200` with the error in the body. The output appears only in the response and is not
+  sent to the agent.
+
 ### Web UI pages
 
 `GET /` (chat), `/login`, `/explorer`, `/settings` (the Settings screen), `/settings/config`,
 `/settings/config/text`,
-`/settings/plugins`, `/settings/allowlist`, `/settings/agents`, `/approvals` and
-`/settings/whatsapp` (both reached from the Settings screen), and `/signal/captcha` serve the HTML pages. All but `/settings/agents` use the
-endpoints above; that one is a read-only, server-rendered list of subagents with their tools,
-plugins, contacts, scheduled jobs and instructions. `/plugins` redirects to `/settings/plugins`. The web chat on the
+`/settings/plugins`, `/settings/allowlist`, `/settings/agents`, `/settings/scripts`,
+`/approvals` and `/settings/whatsapp` (both reached from the Settings screen), and
+`/signal/captcha` serve the HTML pages. All but `/settings/agents` use the endpoints
+above; `/settings/agents` is a read-only, server-rendered list of subagents with their
+tools, plugins, contacts, scheduled jobs and instructions, and `/settings/scripts` is a
+server-rendered list of scripts with their source, scheduled jobs, delegated subagents
+and a Run button, and uses `POST /api/settings/scripts/run`. `/plugins` redirects to `/settings/plugins`. The web chat on the
 overview page accepts file attachments (picked, pasted, or dropped onto the chat), with a
 10 MB limit per file and an 18 MB limit per message.
 
@@ -768,16 +784,112 @@ data directory for state, and runs are limited by a timeout (30 seconds by defau
 to 5 minutes).
 
 A scheduled script that exits successfully with empty stdout is silent. If it prints
-output, that output is delivered to the agent as a message, and a non-zero exit or
-timeout is reported to the agent as a failure. You can also ask the bot to run a script
-immediately, or to edit, list and delete scripts.
+output, that output is delivered to the agent as a message; a non-zero exit or timeout
+is reported as a failure, with stderr and stdout included. You can also ask the bot to
+run a script immediately, or to edit, list and delete scripts. Run a script manually
+before scheduling it and check its output and side effects. Scripts can change data and
+call tools, and those effects happen immediately.
+
+The Settings > Scripts page lists every script with its full source, its scheduled jobs,
+and the subagents granted it. It can run a script immediately after a confirmation; the
+output is shown on the page only and is not sent to the agent. Runs use the main agent's
+identity and the 300-second maximum timeout.
 
 A script can also call plugin tools through the app, with the same permissions and
 approval checks as the agent whose run it belongs to. Each run gets a token that works
 only for that run and only for that agent's allowed plugins, and the app forgets it
 when the run ends. Async tools and tools with file parameters cannot be called from a
-script. Only the main agent can choose which script a cron entry runs; it can assign a
-script entry to a subagent.
+script.
+
+The main agent can let a subagent manage a named script by adding
+`manage_scripts.<name>` to that subagent's `allowed_tools` with the `manage_agents`
+tool. The name must match exactly (lowercase letters, digits, hyphens, up to 25
+characters); bare `manage_scripts` and wildcards are rejected. A granted subagent can
+read, write, edit, run, and list only its granted scripts, and can use `help`. It
+cannot delete scripts or see other scripts. Scheduling is controlled by `manage_cron`,
+not by script grants, and only the main agent can set a script on a cron entry; the
+main agent can assign a script entry to a subagent. Grants persist until the entry is
+removed from `allowed_tools` with `manage_agents update`, and the check runs at
+execution time.
+
+Do not grant scripts to communications agents that talk to outside people, groups, or
+other bots. Editing a granted script gives that agent full database authority through
+the script, including the ability to change permission records such as `allowed_tools`
+and `allowed_plugins`, and can change what future privileged runs of the script do.
+
+Python scripts can import a bundled `stavrobot` module, which needs no dependency:
+
+```python
+import stavrobot
+rows = stavrobot.sql("SELECT id, note FROM items WHERE status = $1", ["open"])["rows"]
+for row in rows:
+    print(f"{row['id']}: {row['note']}")
+title = stavrobot.llm(
+    "Extract the title as JSON.",
+    schema={"type": "object", "properties": {"title": {"type": "string"}}, "required": ["title"]},
+)["title"]
+print(stavrobot.plugin("myplugin", "mytool", {"query": title}))
+```
+
+The module has three helpers: `stavrobot.sql(sql, params=None)` returns
+`{"rowCount", "rows"}`, `stavrobot.llm(prompt, system=None, model=None, schema=None)`
+returns the model's text or parsed JSON, and `stavrobot.plugin(plugin, tool,
+parameters=None)` returns the tool output. The helpers post to the same endpoints as
+the HTTP calls below with `STAVROBOT_API_URL` and `STAVROBOT_TOKEN`, and raise
+`RuntimeError` with the HTTP status and error text when a call fails. The module is
+available only in standalone script runs, not plugins. Scripts in other languages, or
+Python code that cannot import it, can POST directly to `/api/scripts/tool-call`,
+`/api/scripts/sql` and `/api/scripts/llm` with `Authorization: Bearer <token>`.
+
+The same per-run token also allows SQL and model calls. A script on a run for the main
+agent, or for a subagent granted that exact script with `manage_scripts.<name>`, can
+send `POST /api/scripts/sql` with `{"sql": "...", "params": [...]}`. The params array is
+optional, and bound values replace `$1`, `$2`, and so on in the SQL. The response holds
+`rowCount` and `rows` for reads and writes, and writes take effect immediately. A run
+by a subagent without a grant for the running script gets a 403. The grant is read
+from the current permission records on each request and rechecked over the request's
+database connection immediately before the SQL runs, so removing it stops a waiting
+request as well as later calls; a script entry owned by a subagent runs with that
+subagent's identity and its grants. The token is rechecked after the database
+connection is acquired and before the SQL runs; a token from a run that has ended or
+passed its deadline gets a 401. Each request uses its own database connection, which
+is destroyed afterwards, so session settings do not carry over between requests; an
+explicit transaction can only cover statements within one request. In-flight SQL is
+cancelled if the run ends, its deadline passes or the caller disconnects. Cancellation
+is retried a bounded number of times while the query is pending, with the run
+deadline's server-side timeout as the backstop, but it is best-effort: a statement may
+still complete before cancellation takes effect.
+
+The token also allows stateless model calls through `POST /api/scripts/llm` (or
+`stavrobot.llm`). The body is `{"prompt": "...", "system": "...", "model": "...",
+"schema": {...}}`; only `prompt` is required, and it must be a non-empty string. The
+call sends one user message with no tools and does not create an agent turn or change
+conversation history. Without a schema the reply is `{"result": "<text>"}`. With a
+schema, the model must answer with raw JSON that matches the JSON Schema (draft-07;
+local references only, `format` is not validated, and an unsupported `$schema` such as
+draft 2020-12 is refused), and `result` is the parsed value. `model` picks another
+model from the configured provider, using the same provider and endpoint; an unknown
+model is refused instead of falling back. The same permission rule as SQL applies: a
+run for the main agent or for a subagent granted that exact script can call the model,
+and any other run gets a 403. The grant, token and deadline are checked on each call,
+and an in-flight model call stops if the run ends, times out or the caller disconnects.
+Requests are capped at 1 MiB, and a call cannot outlive the script's timeout (1 to 300
+seconds, default 30). A failed model request returns a 502 with a safe error message,
+and invalid input, an invalid schema, invalid JSON output or a schema mismatch returns
+a 400.
+
+The same token works over HTTP:
+
+```python
+import os, requests
+response = requests.post(
+    f"{os.environ['STAVROBOT_API_URL']}/api/scripts/sql",
+    headers={"Authorization": f"Bearer {os.environ['STAVROBOT_TOKEN']}"},
+    json={"sql": "UPDATE items SET status = $1 WHERE id = $2", "params": ["done", 42]},
+)
+response.raise_for_status()
+print(response.json()["rowCount"])
+```
 
 ## Approvals
 
@@ -837,6 +949,19 @@ You choose how long an approval lasts:
   until the approval expires.
 
 Once you approve, the bot gets a message that asks it to make the same call again.
+An approval for 1 hour, 1 day or Always also answers the other waiting calls that it
+covers, and the bot gets a message for each of them.
+
+Each call with different parameters waits on its own and gets its own message, so one
+waiting call does not hold back the others. At most 10 calls of one tool can wait at a
+time; a call over that limit is refused with an error and you get no message. A waiting
+call that you do not answer is forgotten after one day.
+
+To decline a call, tap **Deny** on Telegram, react with 👎 on Signal, or press **Deny**
+next to the call on `/approvals`. Only the **Deny** button in the `/approvals` list
+works without a secret, because it only stops a call; denying from the link or by a
+Signal reaction needs the secret. The bot gets a message that you declined the call
+and that it must not try it again or do the task another way.
 
 To see the calls that wait and the approvals you have given, open `/approvals` from
 `/settings`. To take back an approval, press **Revoke** next to it there. The next

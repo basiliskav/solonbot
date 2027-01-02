@@ -475,7 +475,7 @@ class ApprovalReactionTests(unittest.TestCase):
         self.assert_not_approved(instances)
 
     def test_reaction_with_an_unknown_emoji_is_ignored(self) -> None:
-        for emoji in ["👎", "", "\N{THUMBS UP SIGN}\N{COMBINING ENCLOSING KEYCAP}", "\N{THUMBS UP SIGN}x"]:
+        for emoji in ["🤷", "", "\N{THUMBS UP SIGN}\N{COMBINING ENCLOSING KEYCAP}", "\N{THUMBS UP SIGN}x"]:
             with self.subTest(emoji):
                 handled, instances = self.react(reaction={"emoji": emoji})
                 self.assertTrue(handled)
@@ -512,6 +512,31 @@ class ApprovalReactionTests(unittest.TestCase):
                 # The bot marks the request message, addressed the way the owner was.
                 self.assertEqual(self.reaction_params(instances), {"emoji": "✅", "targetAuthor": BOT_ACCOUNT, "targetTimestamp": self.SENT_TIMESTAMP, "recipient": [recipient]})
                 self.assertNotIn(self.SENT_TIMESTAMP, bridge._approval_messages)
+
+    def test_reaction_from_the_owner_denies_with_the_secret_and_shows_it(self) -> None:
+        # A thumbs down denies the request, with or without a variation selector.
+        for emoji in ["👎", "👎\ufe0f"]:
+            with self.subTest(emoji=emoji):
+                self.setUp()
+                bridge._password = "pw"
+                handled, instances = self.react(reaction={"emoji": emoji})
+                self.assertTrue(handled)
+                request = self.app_requests(instances)[0]
+                self.assertEqual((request["method"], request["path"]), ("POST", "/api/approvals/deny"))
+                self.assertEqual(json.loads(request["body"]), {"secret": self.SECRET})
+                self.assertEqual(request["headers"]["Content-Type"], "application/json")
+                self.assertEqual(request["headers"]["Authorization"], f"Basic {base64.b64encode(b':pw').decode()}")
+
+                # The bot marks the request message, addressed the way the owner was.
+                self.assertEqual(self.reaction_params(instances), {"emoji": "✅", "targetAuthor": BOT_ACCOUNT, "targetTimestamp": self.SENT_TIMESTAMP, "recipient": [PHONE_NUMBER]})
+                self.assertNotIn(self.SENT_TIMESTAMP, bridge._approval_messages)
+
+    def test_deny_reaction_to_a_request_that_no_longer_waits_is_answered_with_a_cross(self) -> None:
+        handled, instances = self.react(app_status=404, reaction={"emoji": "👎"})
+        self.assertTrue(handled)
+        self.assertEqual(len(self.app_requests(instances)), 1)
+        self.assertEqual(self.reaction_params(instances)["emoji"], "❌")
+        self.assertNotIn(self.SENT_TIMESTAMP, bridge._approval_messages)
 
     def test_reaction_to_a_request_that_no_longer_waits_is_answered_with_a_cross(self) -> None:
         handled, instances = self.react(app_status=404)
